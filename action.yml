@@ -1,0 +1,53 @@
+name: 'ssespec SSE Chaos & Conformance Test'
+description: 'Validate text/event-stream endpoints and run SSE conformance, Last-Event-ID resumption, and chaos checks in CI.'
+author: 'Shahriyar (@seedfunded)'
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  url:
+    description: 'Target SSE endpoint URL to probe and validate'
+    required: true
+  preset:
+    description: 'Protocol preset to validate against (generic, openai, anthropic, gemini, mcp)'
+    required: false
+    default: 'generic'
+  method:
+    description: 'HTTP method for the SSE request (GET or POST)'
+    required: false
+    default: 'GET'
+  headers:
+    description: 'Optional JSON object of request headers (e.g. {"Authorization":"Bearer ..."})'
+    required: false
+    default: ''
+  body:
+    description: 'Optional request body string (for POST SSE endpoints like OpenAI/Anthropic/MCP)'
+    required: false
+    default: ''
+  timeout-ms:
+    description: 'Maximum duration in milliseconds to wait for the stream'
+    required: false
+    default: '15000'
+  junit:
+    description: 'Optional file path to write JUnit XML test results'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run ssespec probe
+      shell: bash
+      run: |
+        ARGS=("probe" "${{ inputs.url }}" "--preset" "${{ inputs.preset }}" "--method" "${{ inputs.method }}" "--timeout" "${{ inputs.timeout-ms }}")
+        if [ -n "${{ inputs.headers }}" ]; then
+          ARGS+=("--headers" "${{ inputs.headers }}")
+        fi
+        if [ -n "${{ inputs.body }}" ]; then
+          ARGS+=("--body" "${{ inputs.body }}")
+        fi
+        if [ -n "${{ inputs.junit }}" ]; then
+          ARGS+=("--junit" "${{ inputs.junit }}")
+        fi
+        npx ssespec@1 "${ARGS[@]}"

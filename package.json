@@ -1,0 +1,86 @@
+{
+  "name": "ssespec",
+  "version": "1.0.0",
+  "description": "Zero-dependency SSE (text/event-stream) parser, OpenAI/Anthropic/Gemini/MCP fixture server, recorder/replay proxy, and chaos test harness.",
+  "keywords": [
+    "sse",
+    "server-sent-events",
+    "event-stream",
+    "eventsource",
+    "mcp",
+    "openai",
+    "anthropic",
+    "gemini",
+    "streaming",
+    "llm",
+    "testing",
+    "chaos",
+    "record-replay",
+    "mock-server",
+    "cli",
+    "typescript",
+    "zero-dependencies"
+  ],
+  "homepage": "https://github.com/seedfunded/ssespec#readme",
+  "bugs": {
+    "url": "https://github.com/seedfunded/ssespec/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seedfunded/ssespec.git"
+  },
+  "license": "MIT",
+  "author": "Shahriyar (@seedfunded)",
+  "type": "module",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "bin": {
+    "ssespec": "dist/esm/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./parser": {
+      "types": "./dist/esm/parser/index.d.ts",
+      "import": "./dist/esm/parser/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./presets": {
+      "types": "./dist/esm/presets/index.d.ts",
+      "import": "./dist/esm/presets/index.js",
+      "require": "./dist/cjs/index.cjs"
+    },
+    "./chaos": {
+      "types": "./dist/esm/chaos/index.d.ts",
+      "import": "./dist/esm/chaos/index.js",
+      "require": "./dist/cjs/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/esm/test/**",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:esm": "tsc -p tsconfig.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json && node scripts/fix-cjs.mjs",
+    "build": "npm run build:esm && npm run build:cjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test dist/esm/test/*.test.js",
+    "bench": "npm run build && node scripts/bench.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
