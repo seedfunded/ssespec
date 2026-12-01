@@ -1,6 +1,6 @@
 # ssespec
 
-Zero-dependency **Server-Sent Events (`text/event-stream`)** parser, mock/chaos server, header-redacting record/replay proxy, and CI conformance harness for **OpenAI**, **Anthropic**, **Gemini**, **MCP Streamable HTTP**, and standard **WHATWG `EventSource`** streams.
+Zero-dependency **Server-Sent Events (`text/event-stream`)** parser, resilient auto-reconnecting client, mock/chaos server, header-redacting record/replay proxy, and CI conformance harness for **OpenAI (Chat + Responses API)**, **Anthropic (text, thinking, tool-use, error)**, **Gemini**, **MCP Streamable HTTP**, and standard **WHATWG `EventSource`** streams.
 
 Built strictly on Web Streams (`ReadableStream`, `TransformStream`, `TextDecoder`) — zero runtime dependencies, strict TypeScript, dual ESM + CommonJS, running identically in **Node 20+, Bun, Deno, Cloudflare Workers, and Next.js Edge**.
 
@@ -18,7 +18,25 @@ npx ssespec --help
 
 ## SDK Quick Start
 
-### Parse any `fetch` SSE stream (Node 20+ / Edge / Workers)
+### 1. Resilient auto-reconnecting SSE client (`connectSSE`)
+
+Unlike browser `EventSource`, `connectSSE` supports `POST`, custom `Authorization` headers, `AbortSignal`, automatic `Last-Event-ID` resumption, server-driven `retry:` backoff, `HTTP 204` stop semantics, and `Mcp-Session-Id` forwarding:
+
+```ts
+import { connectSSE } from "ssespec";
+
+for await (const event of connectSSE("http://127.0.0.1:4040/mcp", {
+  method: "POST",
+  headers: { Authorization: "Bearer " + process.env.API_KEY },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call" }),
+  maxRetries: 5,
+  stopOn: (e) => e.data === "[DONE]",
+})) {
+  console.log(event.id, event.event, event.data);
+}
+```
+
+### 2. Parse & validate any `fetch` SSE stream
 
 ```ts
 import { parseSSEStream, validateSSEStream } from "ssespec";
@@ -30,33 +48,23 @@ for await (const event of parseSSEStream(res.body!)) {
   events.push(event);
 }
 
-const report = validateSSEStream("openai", events);
+const report = validateSSEStream("openai-responses", events);
 console.log(report.valid, report.reconstructedText);
 ```
 
-### Spin up an offline Chaos Mock Server in tests
+### 3. Offline Chaos Mock Server with smart drop-and-resume
 
 ```ts
 import { startMockSSEServer, probeSSEEndpoint } from "ssespec";
 
 const server = await startMockSSEServer({
   preset: "mcp",
+  mcpSessionId: "sess-01",
   supportResumption: true,
-  chaos: {
-    randomSplitMaxBytes: 4,
-    seed: 42,
-    prependBom: true,
-    mixedLineEndings: true,
-    injectKeepalives: true,
-  },
+  chaos: { dropAfterEvents: 3, randomSplitMaxBytes: 4, seed: 42, prependBom: true },
 });
 
-const result = await probeSSEEndpoint({
-  url: server.url,
-  preset: "mcp",
-  testResumption: true,
-});
-
+const result = await probeSSEEndpoint({ url: server.url, preset: "mcp", testResumption: true });
 console.log(result.passed, result.checks);
 await server.close();
 ```
@@ -64,20 +72,21 @@ await server.close();
 ## CLI Usage (`npx ssespec`)
 
 ```bash
-# Mock an OpenAI streaming endpoint with 1-byte chunk fragmentation & UTF-8
-npx ssespec serve --preset openai --port 4040 --split-bytes 1 --utf8
+# Mock an OpenAI Responses API or Anthropic thinking stream with 1-byte chaos & UTF-8
+npx ssespec serve --preset openai-responses --port 4040 --split-bytes 1 --utf8
+npx ssespec serve --preset anthropic --anthropic-mode thinking --port 4040
 
-# Probe & validate a live MCP Streamable HTTP endpoint (with Last-Event-ID resumption + JUnit XML)
-npx ssespec probe http://127.0.0.1:4040 --preset mcp --resume --junit ssespec-report.xml
+# Probe a live SSE endpoint with curl-style -H headers, Last-Event-ID resumption & JUnit XML
+npx ssespec probe http://127.0.0.1:4040 --preset mcp -H "Authorization: Bearer tok" --resume --junit report.xml
 
 # Record a live LLM/MCP SSE stream (Authorization, API keys & Cookies auto-redacted)
 npx ssespec record --upstream https://api.anthropic.com --out fixtures/claude.sse.jsonl --port 4041
 
+# Inspect a recorded cassette (timing, byte counts, preset validation & reconstructed text)
+npx ssespec inspect fixtures/claude.sse.jsonl --preset anthropic
+
 # Replay deterministically in CI at instant speed with 1-byte chaos fragmentation
 npx ssespec replay fixtures/claude.sse.jsonl --port 4042 --speed 0 --split-bytes 1
-
-# Print a wire-encoded fixture to stdout
-npx ssespec fixture anthropic --utf8
 ```
 
 ## Supported Protocol Presets
@@ -85,9 +94,10 @@ npx ssespec fixture anthropic --utf8
 | Preset | Wire Contract Validated |
 | :--- | :--- |
 | **`openai`** | `chat.completion.chunk` JSON deltas, `finish_reason`, and terminal `data: [DONE]` sentinel |
-| **`anthropic`** | `message_start`, `content_block_start`, `ping`, `content_block_delta` (`text_delta`), `message_delta`, `message_stop` |
+| **`openai-responses`** | `response.created`, `response.output_text.delta`, `response.completed`, and monotonic `sequence_number` |
+| **`anthropic`** | `message_start`, `text_delta`, `thinking_delta`, `input_json_delta`, `ping`, `message_stop`, and terminal `error` |
 | **`gemini`** | `candidates[].content.parts[].text` JSON frames and `finishReason` |
-| **`mcp`** | Streamable HTTP JSON-RPC 2.0 notifications/results, priming events, and `Last-Event-ID` resumption |
+| **`mcp`** | Streamable HTTP JSON-RPC 2.0 notifications/results, `Mcp-Session-Id`, and `Last-Event-ID` resumption |
 | **`generic`** | Standard WHATWG HTML 9.2.6 `EventSource` framing |
 
 ## Reusable GitHub Action
@@ -107,11 +117,12 @@ Measured with `npm run bench` (5,000 streams per preset, Node v26.13.1, Apple M5
 
 | Preset | Events/sec | Throughput | 1-Byte Chaos |
 | :--- | :--- | :--- | :--- |
-| **generic** | 3,229,105 evt/s | 113.1 MB/s | 166,493 evt/s |
-| **anthropic** | 2,969,138 evt/s | 325.9 MB/s | 103,304 evt/s |
-| **mcp** | 2,690,094 evt/s | 357.7 MB/s | 96,094 evt/s |
-| **openai** | 2,548,626 evt/s | 411.5 MB/s | 84,893 evt/s |
-| **gemini** | 2,230,223 evt/s | 455.2 MB/s | 55,680 evt/s |
+| **anthropic** | 3,352,654 evt/s | 367.9 MB/s | 107,212 evt/s |
+| **generic** | 3,247,757 evt/s | 113.7 MB/s | 167,464 evt/s |
+| **openai** | 2,596,661 evt/s | 419.2 MB/s | 84,228 evt/s |
+| **mcp** | 2,517,946 evt/s | 334.8 MB/s | 94,696 evt/s |
+| **openai-responses** | 2,167,483 evt/s | 401.7 MB/s | 61,512 evt/s |
+| **gemini** | 2,159,599 evt/s | 440.7 MB/s | 60,473 evt/s |
 
 ## License
 

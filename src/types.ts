@@ -1,4 +1,10 @@
-export type SSEPresetName = 'generic' | 'openai' | 'anthropic' | 'gemini' | 'mcp';
+export type SSEPresetName =
+  | 'generic'
+  | 'openai'
+  | 'openai-responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'mcp';
 
 export interface SSEEvent {
   /** Event type (defaults to 'message' per WHATWG spec). */
@@ -35,7 +41,7 @@ export interface SSEParser {
 export interface PresetFixtureOptions {
   /** Custom tokens/messages to stream. */
   tokens?: string[];
-  /** Model name for LLM presets (openai, anthropic, gemini). */
+  /** Model name for LLM presets (openai, openai-responses, anthropic, gemini). */
   model?: string;
   /** Base event ID prefix for MCP/generic resumption tests. */
   idPrefix?: string;
@@ -43,6 +49,8 @@ export interface PresetFixtureOptions {
   includeUtf8?: boolean;
   /** Optional retry hint in milliseconds on the first event. */
   retryMs?: number;
+  /** Optional Anthropic stream variant: 'text' (default), 'thinking', 'tool-use', or 'error'. */
+  anthropicMode?: 'text' | 'thinking' | 'tool-use' | 'error';
 }
 
 export interface PresetValidationResult {
@@ -52,6 +60,8 @@ export interface PresetValidationResult {
   errors: string[];
   warnings: string[];
   reconstructedText: string;
+  /** Reconstructed extended-thinking text (when present in Anthropic/reasoning streams). */
+  reconstructedThinking?: string;
 }
 
 export type ChaosFaultType =
@@ -114,6 +124,7 @@ export interface ProbeResult {
   passed: boolean;
   statusCode: number;
   contentType: string;
+  mcpSessionId?: string;
   eventCount: number;
   commentCount: number;
   bytesReceived: number;
@@ -123,6 +134,31 @@ export interface ProbeResult {
   checks: ProbeCheck[];
   validation: PresetValidationResult;
   events: SSEEvent[];
+}
+
+export interface ConnectSSEOptions {
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string | Uint8Array;
+  signal?: AbortSignal;
+  /** Maximum number of reconnect attempts after initial connection (default: 5). */
+  maxRetries?: number;
+  /** Initial/default reconnect delay in ms before server sends `retry:` (default: 1000). */
+  initialRetryMs?: number;
+  /** Maximum backoff delay in ms when exponential backoff is used (default: 30000). */
+  maxRetryMs?: number;
+  /** Optional initial Last-Event-ID to send on the first request. */
+  lastEventId?: string;
+  /** Custom fetch implementation (defaults to globalThis.fetch). */
+  fetch?: typeof globalThis.fetch;
+  /** Return true when the stream has reached a logical terminal event and should NOT reconnect. */
+  stopOn?: (event: SSEEvent) => boolean;
+  /** Called whenever a reconnect attempt is scheduled. */
+  onReconnect?: (info: { attempt: number; delayMs: number; lastEventId: string; reason: string }) => void;
+  /** Called when an SSE comment (`: ...`) is received. */
+  onComment?: (comment: string) => void;
+  /** Called when `Mcp-Session-Id` header is received from the server. */
+  onSessionId?: (sessionId: string) => void;
 }
 
 export interface CassetteHeaderRecord {
@@ -146,6 +182,22 @@ export interface CassetteChunkRecord {
 
 export type CassetteRecord = CassetteHeaderRecord | CassetteChunkRecord;
 
+export interface CassetteInspection {
+  method: string;
+  path: string;
+  statusCode: number;
+  recordedAt: string;
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string>;
+  chunkCount: number;
+  totalBytes: number;
+  durationMs: number;
+  eventCount: number;
+  commentCount: number;
+  lastEventId: string;
+  events: SSEEvent[];
+}
+
 export interface MockServerOptions {
   host?: string;
   port?: number;
@@ -157,6 +209,8 @@ export interface MockServerOptions {
   chaos?: ChaosFaultConfig;
   /** Support Last-Event-ID resumption automatically when client reconnects. */
   supportResumption?: boolean;
+  /** Optional Mcp-Session-Id header to emit on responses. */
+  mcpSessionId?: string;
 }
 
 export interface RecorderOptions {

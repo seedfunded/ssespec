@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
   SUPPORTED_PRESETS,
+  connectSSE,
   createSSEFixture,
   encodeSSEStream,
+  inspectCassette,
   parseSSEText,
+  serializeCassette,
+  startMockSSEServer,
   validateSSEStream,
 } from '../index.js';
 
-describe('ssespec — protocol presets & CommonJS parity', () => {
-  it('generates and validates all 5 protocol presets with UTF-8 payloads', () => {
+describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS parity', () => {
+  it('generates and validates all 6 protocol presets with UTF-8 payloads', () => {
     for (const preset of SUPPORTED_PRESETS) {
       const fixture = createSSEFixture(preset, { includeUtf8: true });
       const wire = encodeSSEStream(fixture);
@@ -57,5 +61,111 @@ describe('ssespec — protocol presets & CommonJS parity', () => {
     const validation = cjs.validateSSEStream('mcp', events);
     assert.equal(validation.valid, true);
     assert.ok(validation.reconstructedText.includes('東京'));
+  });
+
+  it('validates openai-responses preset and detects out-of-order sequence_number', () => {
+    const fixture = createSSEFixture('openai-responses', { includeUtf8: true });
+    const wire = encodeSSEStream(fixture);
+    const { events } = parseSSEText(wire);
+    const ok = validateSSEStream('openai-responses', events);
+    assert.equal(ok.valid, true, ok.errors.join('; '));
+    assert.ok(ok.reconstructedText.includes('東京'));
+
+    const swapped = [...events];
+    const tmp = swapped[2]!;
+    swapped[2] = swapped[3]!;
+    swapped[3] = tmp;
+    const bad = validateSSEStream('openai-responses', swapped);
+    assert.equal(bad.valid, false);
+    assert.ok(bad.errors.some((e) => e.includes('out-of-order sequence_number')));
+  });
+
+  it('supports Anthropic thinking, tool-use, and terminal error modes', () => {
+    for (const mode of ['thinking', 'tool-use', 'error'] as const) {
+      const fixture = createSSEFixture('anthropic', { anthropicMode: mode, includeUtf8: true });
+      const wire = encodeSSEStream(fixture);
+      const { events } = parseSSEText(wire);
+      const res = validateSSEStream('anthropic', events);
+      assert.equal(res.valid, true, `Anthropic mode "${mode}" failed: ${res.errors.join('; ')}`);
+      if (mode === 'thinking') {
+        assert.ok(res.reconstructedThinking?.includes('Verifying SSE frame boundaries'));
+      }
+    }
+  });
+
+  it('connectSSE reconnects with Last-Event-ID after mid-stream drop and captures Mcp-Session-Id', async () => {
+    const server = await startMockSSEServer({
+      preset: 'mcp',
+      mcpSessionId: 'mcp-sess-99',
+      supportResumption: true,
+      chaos: { dropAfterEvents: 3, splitBytes: 3 },
+      events: createSSEFixture('mcp', { retryMs: 10, includeUtf8: true }),
+    });
+
+    const reconnects: Array<{ attempt: number; lastEventId: string }> = [];
+    let capturedSessionId: string | undefined;
+
+    try {
+      const received = [];
+      for await (const evt of connectSSE(server.url, {
+        method: 'POST',
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call' }),
+        maxRetries: 3,
+        onSessionId: (id) => {
+          capturedSessionId = id;
+        },
+        onReconnect: (info) => {
+          reconnects.push({ attempt: info.attempt, lastEventId: info.lastEventId });
+        },
+        stopOn: (evt) => {
+          if (!evt.data) return false;
+          try {
+            const parsed = JSON.parse(evt.data) as { id?: number };
+            return parsed.id === 1;
+          } catch {
+            return false;
+          }
+        },
+      })) {
+        received.push(evt);
+      }
+
+      assert.equal(capturedSessionId, 'mcp-sess-99');
+      assert.equal(reconnects.length, 1);
+      assert.equal(reconnects[0]?.lastEventId, 'evt-2');
+
+      const validation = validateSSEStream('mcp', received);
+      assert.equal(validation.valid, true, validation.errors.join('; '));
+      assert.ok(validation.reconstructedText.includes('🚀'));
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('inspects a recorded .sse.jsonl cassette cleanly', () => {
+    const jsonl = serializeCassette([
+      {
+        type: 'meta',
+        version: 1,
+        recordedAt: '2026-12-01T12:00:00.000Z',
+        method: 'POST',
+        path: '/v1/responses',
+        statusCode: 200,
+        requestHeaders: { authorization: '[REDACTED]' },
+        responseHeaders: { 'content-type': 'text/event-stream' },
+      },
+      {
+        type: 'chunk',
+        offsetMs: 12,
+        dataBase64: Buffer.from('id: r1\nevent: ping\ndata: ok\n\n').toString('base64'),
+      },
+    ]);
+
+    const summary = inspectCassette(jsonl);
+    assert.equal(summary.method, 'POST');
+    assert.equal(summary.path, '/v1/responses');
+    assert.equal(summary.eventCount, 1);
+    assert.equal(summary.durationMs, 12);
+    assert.equal(summary.lastEventId, 'r1');
   });
 });

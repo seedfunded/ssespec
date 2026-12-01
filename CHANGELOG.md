@@ -2,6 +2,18 @@
 
 All notable changes to `ssespec` are documented in this file.
 
+## [1.1.0] - 2026-12-01
+
+### Added
+- **`connectSSE(url, options)`** resilient, zero-dependency `fetch`-based SSE client (`Node 20+ / Bun / Deno / Edge / Browsers`) supporting `POST` + custom headers + `AbortSignal`, automatic `Last-Event-ID` reconnection, server-driven `retry:` backoff, `HTTP 204` stop-reconnecting semantics, `Mcp-Session-Id` header forwarding, and logical `stopOn(event)` termination.
+- **`openai-responses` preset & validator** (`response.created`, `response.output_item.added`, `response.output_text.delta`, `response.output_text.done`, `response.completed`) with `sequence_number` ordering verification.
+- **Anthropic `thinking`, `tool-use`, and `error` modes** (`--anthropic-mode thinking|tool-use|error`) supporting `thinking_delta`, `signature_delta`, `input_json_delta`, and terminal `event: error`.
+- **`inspectCassette()` & `npx ssespec inspect <file.sse.jsonl>`** to summarize cassette metadata, chunk timing, byte counts, and reconstructed text/thinking.
+- **Curl-style `-H "Key: Value"`** repeatable header flag on `ssespec probe` and `--mcp-session <id>` on `ssespec serve`.
+
+### Fixed
+- `startMockSSEServer` now applies `chaos.dropAfterEvents` only to the initial connection when `supportResumption` is enabled, so `Last-Event-ID` reconnects deliver the remaining stream cleanly.
+
 ## [1.0.0] - 2026-11-30
 
 ### Added

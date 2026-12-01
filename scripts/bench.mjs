@@ -9,7 +9,7 @@ import {
 const ITERATIONS = 5000;
 const encoder = new TextEncoder();
 
-const presets = ['generic', 'openai', 'anthropic', 'gemini', 'mcp'];
+const presets = ['generic', 'openai', 'openai-responses', 'anthropic', 'gemini', 'mcp'];
 
 console.log(`ssespec benchmark (${ITERATIONS} streams per preset, Node ${process.version})\n`);
 console.log('| Preset | Events/sec | Throughput (MB/s) | 1-Byte Chaos (events/sec) |');

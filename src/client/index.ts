@@ -1,0 +1,186 @@
+import { createSSEParser } from '../parser/index.js';
+import type { ConnectSSEOptions, SSEEvent } from '../types.js';
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Resilient, zero-dependency `fetch`-based SSE client (runs in Node 20+, Bun, Deno,
+ * Cloudflare Workers, and Browsers).
+ *
+ * Unlike native `EventSource`, `connectSSE` supports:
+ * - `POST` requests, JSON bodies, custom `Authorization` headers, and `AbortSignal`
+ * - Automatic `Last-Event-ID` tracking & reconnection on premature stream termination
+ * - Server-driven `retry:` interval updates (per WHATWG 9.2.6) with exponential backoff cap
+ * - Automatic `HTTP 204 No Content` stop-reconnecting semantics (per WHATWG 9.2.6)
+ * - Automatic `Mcp-Session-Id` header capture and forwarding on reconnects
+ * - Logical stream termination via `stopOn(event)` (e.g. OpenAI `[DONE]`, Anthropic `message_stop`)
+ */
+export async function* connectSSE(
+  url: string,
+  options: ConnectSSEOptions = {}
+): AsyncGenerator<SSEEvent, void, undefined> {
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const method = options.method ?? 'GET';
+  const maxRetries = options.maxRetries ?? 5;
+  const maxRetryMs = options.maxRetryMs ?? 30000;
+  let serverRetryMs = options.initialRetryMs ?? 1000;
+  let lastEventId = options.lastEventId ?? '';
+  let mcpSessionId: string | undefined;
+  let attempt = 0;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      ...options.headers,
+    };
+
+    if (lastEventId.length > 0) {
+      headers['Last-Event-ID'] = lastEventId;
+    }
+    if (mcpSessionId && !headers['Mcp-Session-Id'] && !headers['mcp-session-id']) {
+      headers['Mcp-Session-Id'] = mcpSessionId;
+    }
+
+    let shouldReconnect = false;
+    let reconnectReason = 'stream-ended';
+
+    try {
+      const res = await fetchFn(url, {
+        method,
+        headers,
+        ...(options.body !== undefined ? { body: options.body as BodyInit } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+
+      const headerSessionId = res.headers.get('mcp-session-id');
+      if (headerSessionId && headerSessionId !== mcpSessionId) {
+        mcpSessionId = headerSessionId;
+        options.onSessionId?.(headerSessionId);
+      }
+
+      // WHATWG 9.2.6: HTTP 204 tells the client to stop reconnecting
+      if (res.status === 204) {
+        return;
+      }
+
+      if (!res.ok) {
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          throw new Error(`SSE connection failed with non-retryable HTTP ${res.status}`);
+        }
+        shouldReconnect = true;
+        reconnectReason = `http-${res.status}`;
+      } else if (res.body) {
+        const queue: SSEEvent[] = [];
+        let stoppedLogically = false;
+        let receivedAnyEventThisAttempt = false;
+
+        const parser = createSSEParser({
+          onEvent: (evt) => {
+            receivedAnyEventThisAttempt = true;
+            lastEventId = evt.id;
+            queue.push(evt);
+          },
+          onComment: (comment) => {
+            options.onComment?.(comment);
+          },
+          onRetry: (retryMs) => {
+            serverRetryMs = retryMs;
+          },
+        });
+
+        // Pre-seed parser lastEventId if we are resuming
+        if (lastEventId.length > 0) {
+          parser.feed(`id: ${lastEventId}\n`);
+        }
+
+        const reader = res.body.getReader();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            parser.feed(value);
+            while (queue.length > 0) {
+              const evt = queue.shift()!;
+              yield evt;
+              if (options.stopOn?.(evt)) {
+                stoppedLogically = true;
+                await reader.cancel();
+                return;
+              }
+            }
+          }
+          parser.flush();
+          while (queue.length > 0) {
+            const evt = queue.shift()!;
+            yield evt;
+            if (options.stopOn?.(evt)) {
+              stoppedLogically = true;
+              return;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (stoppedLogically) {
+          return;
+        }
+
+        if (receivedAnyEventThisAttempt) {
+          // Reset consecutive failure counter when progress was made
+          attempt = 0;
+        }
+
+        // If no stopOn predicate was given and we have no resumption ID, don't loop forever on normal EOF
+        if (!options.stopOn && lastEventId.length === 0) {
+          return;
+        }
+
+        shouldReconnect = true;
+        reconnectReason = 'premature-eof';
+      } else {
+        return;
+      }
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+      if (err instanceof Error && err.message.startsWith('SSE connection failed with non-retryable')) {
+        throw err;
+      }
+      shouldReconnect = true;
+      reconnectReason = err instanceof Error ? err.message : 'network-error';
+    }
+
+    if (!shouldReconnect || attempt >= maxRetries) {
+      return;
+    }
+
+    attempt++;
+    const delayMs = Math.min(maxRetryMs, serverRetryMs * Math.pow(2, Math.min(attempt - 1, 4)));
+    options.onReconnect?.({ attempt, delayMs, lastEventId, reason: reconnectReason });
+    await sleep(delayMs, options.signal);
+  }
+}

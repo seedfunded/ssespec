@@ -1,10 +1,10 @@
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { formatProbeJUnit, probeSSEEndpoint } from './chaos/index.js';
 import { encodeSSEStream } from './parser/index.js';
-import { createSSEFixture, isSupportedPreset, SUPPORTED_PRESETS } from './presets/index.js';
-import { startRecordProxy, startReplayServer } from './recorder/index.js';
+import { createSSEFixture, isSupportedPreset, SUPPORTED_PRESETS, validateSSEStream } from './presets/index.js';
+import { inspectCassette, startRecordProxy, startReplayServer } from './recorder/index.js';
 import { startMockSSEServer } from './server/index.js';
-import type { ChaosFaultConfig, SSEPresetName } from './types.js';
+import type { ChaosFaultConfig, PresetFixtureOptions, SSEPresetName } from './types.js';
 
 const HELP = `ssespec — Zero-dependency SSE (text/event-stream) mock, record/replay & chaos CLI
 
@@ -14,13 +14,15 @@ Usage:
   ssespec record  --upstream <url> --out <file> [options]
                                         Record a live SSE stream (headers auto-redacted)
   ssespec replay  <file> [options]      Replay a recorded .sse.jsonl cassette
+  ssespec inspect <file> [options]      Inspect & summarize a .sse.jsonl cassette
   ssespec fixture <preset> [options]    Print a wire-encoded SSE fixture to stdout
 
 Presets:
-  generic | openai | anthropic | gemini | mcp
+  generic | openai | openai-responses | anthropic | gemini | mcp
 
-Serve / Replay Chaos Options:
+Serve / Replay / Fixture Options:
   --preset <name>       Preset fixture (default: generic)
+  --anthropic-mode <m>  Anthropic mode: text | thinking | tool-use | error
   --port <n>            Port to listen on (default: 4040)
   --host <addr>         Host to bind (default: 127.0.0.1)
   --delay <ms>          Delay between events/chunks in ms (default: 0)
@@ -31,33 +33,59 @@ Serve / Replay Chaos Options:
   --crlf                Mix \\r\\n, \\r, and \\n line endings
   --bom                 Prepend UTF-8 BOM (0xEF 0xBB 0xBF)
   --keepalive           Inject ': keepalive' comment frames
-  --drop-after <n>      Drop stream after N events (tests Last-Event-ID resumption)
+  --drop-after <n>      Drop stream after N events (resumes cleanly on Last-Event-ID)
   --duplicate <idx>     Duplicate event at 0-based index
   --corrupt-json <idx>  Inject malformed JSON at 0-based index
+  --mcp-session <id>    Emit Mcp-Session-Id header from mock server
   --utf8                Include multi-byte UTF-8 / emoji tokens
   --no-resume           Disable Last-Event-ID resumption on mock server
 
 Probe Options:
   --preset <name>       Validate against protocol preset (default: generic)
   --method <GET|POST>   HTTP method (default: GET)
+  -H, --header <k: v>   Add HTTP request header (repeatable, curl-style)
   --headers <json>      JSON object of request headers
   --body <string>       Request body string
   --timeout <ms>        Request timeout in ms (default: 15000)
   --resume              Also verify Last-Event-ID resumption
   --json                Output JSON report
   --junit <file>        Write JUnit XML report to file
+
+Inspect Options:
+  --preset <name>       Also validate cassette against a preset & reconstruct text
+  --json                Output JSON inspection report
 `;
 
-function parseArgs(argv: string[]): { positionals: string[]; flags: Map<string, string | boolean> } {
+interface ParsedArgs {
+  positionals: string[];
+  flags: Map<string, string | boolean>;
+  multiHeaders: Record<string, string>;
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
+  const multiHeaders: Record<string, string> = {};
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
-    if (token.startsWith('--')) {
+    if (token === '-H' || token === '--header') {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error(`Missing value after ${token}. Expected "Key: Value".`);
+      }
+      const colonIdx = next.indexOf(':');
+      if (colonIdx === -1) {
+        throw new Error(`Invalid header "${next}". Expected "Key: Value".`);
+      }
+      const hKey = next.slice(0, colonIdx).trim();
+      const hVal = next.slice(colonIdx + 1).trim();
+      multiHeaders[hKey] = hVal;
+      i++;
+    } else if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
+      if (next !== undefined && !next.startsWith('--') && next !== '-H') {
         flags.set(key, next);
         i++;
       } else {
@@ -70,7 +98,7 @@ function parseArgs(argv: string[]): { positionals: string[]; flags: Map<string, 
     }
   }
 
-  return { positionals, flags };
+  return { positionals, flags, multiHeaders };
 }
 
 function getStringFlag(flags: Map<string, string | boolean>, key: string): string | undefined {
@@ -106,6 +134,18 @@ function parsePreset(raw: string | undefined): SSEPresetName {
     );
   }
   return name;
+}
+
+function parseAnthropicMode(
+  raw: string | undefined
+): PresetFixtureOptions['anthropicMode'] | undefined {
+  if (!raw) return undefined;
+  if (raw === 'text' || raw === 'thinking' || raw === 'tool-use' || raw === 'error') {
+    return raw;
+  }
+  throw new Error(
+    `Unsupported --anthropic-mode "${raw}". Use text, thinking, tool-use, or error.`
+  );
 }
 
 function buildChaosFromFlags(flags: Map<string, string | boolean>): ChaosFaultConfig | undefined {
@@ -146,7 +186,7 @@ function buildChaosFromFlags(flags: Map<string, string | boolean>): ChaosFaultCo
 }
 
 async function main(): Promise<void> {
-  const { positionals, flags } = parseArgs(process.argv.slice(2));
+  const { positionals, flags, multiHeaders } = parseArgs(process.argv.slice(2));
   const command = positionals[0];
 
   if (!command || flags.get('help') === true) {
@@ -158,7 +198,11 @@ async function main(): Promise<void> {
     case 'fixture': {
       const preset = parsePreset(positionals[1] ?? getStringFlag(flags, 'preset'));
       const includeUtf8 = flags.get('utf8') === true;
-      const events = createSSEFixture(preset, { includeUtf8 });
+      const anthropicMode = parseAnthropicMode(getStringFlag(flags, 'anthropic-mode'));
+      const events = createSSEFixture(preset, {
+        includeUtf8,
+        ...(anthropicMode ? { anthropicMode } : {}),
+      });
       process.stdout.write(encodeSSEStream(events));
       return;
     }
@@ -169,6 +213,8 @@ async function main(): Promise<void> {
       const host = getStringFlag(flags, 'host') ?? '127.0.0.1';
       const delayMs = getIntFlag(flags, 'delay') ?? 0;
       const includeUtf8 = flags.get('utf8') === true;
+      const anthropicMode = parseAnthropicMode(getStringFlag(flags, 'anthropic-mode'));
+      const mcpSessionId = getStringFlag(flags, 'mcp-session');
       const chaos = buildChaosFromFlags(flags);
       const supportResumption = flags.get('no-resume') !== true;
 
@@ -176,9 +222,13 @@ async function main(): Promise<void> {
         host,
         port,
         preset,
-        events: createSSEFixture(preset, { includeUtf8 }),
+        events: createSSEFixture(preset, {
+          includeUtf8,
+          ...(anthropicMode ? { anthropicMode } : {}),
+        }),
         delayMs,
         ...(chaos ? { chaos } : {}),
+        ...(mcpSessionId ? { mcpSessionId } : {}),
         supportResumption,
       });
 
@@ -208,7 +258,8 @@ async function main(): Promise<void> {
       }
 
       const headersRaw = getStringFlag(flags, 'headers');
-      const headers = headersRaw ? (JSON.parse(headersRaw) as Record<string, string>) : undefined;
+      const jsonHeaders = headersRaw ? (JSON.parse(headersRaw) as Record<string, string>) : {};
+      const mergedHeaders = { ...jsonHeaders, ...multiHeaders };
       const body = getStringFlag(flags, 'body');
       const timeoutMs = getIntFlag(flags, 'timeout') ?? 15000;
       const testResumption = flags.get('resume') === true;
@@ -216,7 +267,7 @@ async function main(): Promise<void> {
       const result = await probeSSEEndpoint({
         url,
         method: methodRaw,
-        ...(headers ? { headers } : {}),
+        ...(Object.keys(mergedHeaders).length > 0 ? { headers: mergedHeaders } : {}),
         ...(body !== undefined ? { body } : {}),
         preset,
         timeoutMs,
@@ -234,6 +285,9 @@ async function main(): Promise<void> {
         process.stdout.write(
           `\nssespec probe — ${result.url} (preset=${result.preset}, ${result.durationMs}ms, TTFB=${result.ttfbMs}ms)\n`
         );
+        if (result.mcpSessionId) {
+          process.stdout.write(`  Mcp-Session-Id: ${result.mcpSessionId}\n`);
+        }
         for (const check of result.checks) {
           const badge = check.passed ? 'PASS' : 'FAIL';
           process.stdout.write(`  [${badge}] ${check.name} — ${check.detail}\n`);
@@ -242,6 +296,9 @@ async function main(): Promise<void> {
           for (const warn of result.validation.warnings) {
             process.stdout.write(`  [WARN] ${warn}\n`);
           }
+        }
+        if (result.validation.reconstructedText) {
+          process.stdout.write(`  Text: ${result.validation.reconstructedText}\n`);
         }
         process.stdout.write(
           `\nResult: ${result.passed ? 'PASSED' : 'FAILED'} (${result.eventCount} events, ${result.bytesReceived} bytes)\n`
@@ -313,6 +370,52 @@ async function main(): Promise<void> {
       };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
+      return;
+    }
+
+    case 'inspect': {
+      const inputFile = positionals[1] ?? getStringFlag(flags, 'file');
+      if (!inputFile) {
+        throw new Error('Missing cassette file. Usage: ssespec inspect <file.sse.jsonl> [options]');
+      }
+      const raw = await readFile(inputFile, 'utf8');
+      const inspection = inspectCassette(raw);
+      const presetRaw = getStringFlag(flags, 'preset');
+      const validation = presetRaw
+        ? validateSSEStream(parsePreset(presetRaw), inspection.events)
+        : undefined;
+
+      if (flags.get('json') === true) {
+        process.stdout.write(
+          JSON.stringify({ ...inspection, ...(validation ? { validation } : {}) }, null, 2) + '\n'
+        );
+        return;
+      }
+
+      process.stdout.write(
+        `\nssespec inspect — ${inputFile} (${inspection.method} ${inspection.path} -> HTTP ${inspection.statusCode})\n`
+      );
+      process.stdout.write(`  Recorded: ${inspection.recordedAt}\n`);
+      process.stdout.write(
+        `  Stream:   ${inspection.eventCount} events, ${inspection.commentCount} comments, ${inspection.chunkCount} chunks, ${inspection.totalBytes} bytes, ${inspection.durationMs}ms\n`
+      );
+      if (inspection.lastEventId) {
+        process.stdout.write(`  Last ID:  ${inspection.lastEventId}\n`);
+      }
+      if (validation) {
+        process.stdout.write(
+          `  Preset:   ${validation.preset} (${validation.valid ? 'VALID' : 'INVALID'})\n`
+        );
+        if (validation.reconstructedThinking) {
+          process.stdout.write(`  Thinking: ${validation.reconstructedThinking}\n`);
+        }
+        if (validation.reconstructedText) {
+          process.stdout.write(`  Text:     ${validation.reconstructedText}\n`);
+        }
+        for (const err of validation.errors) {
+          process.stdout.write(`  [ERR]     ${err}\n`);
+        }
+      }
       return;
     }
 

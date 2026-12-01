@@ -1,12 +1,15 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFile, writeFile } from 'node:fs/promises';
 import { sliceIntoChaosChunks } from '../chaos/index.js';
+import { createSSEParser } from '../parser/index.js';
 import type {
   CassetteChunkRecord,
   CassetteHeaderRecord,
+  CassetteInspection,
   CassetteRecord,
   RecorderOptions,
   ReplayerOptions,
+  SSEEvent,
 } from '../types.js';
 
 const DEFAULT_SENSITIVE_HEADER_PATTERNS = [
@@ -79,6 +82,51 @@ export function parseCassette(jsonl: string): {
   }
 
   return { meta, chunks };
+}
+
+/**
+ * Parses and summarizes a `.sse.jsonl` cassette file (metadata, chunk timing,
+ * total bytes, parsed SSE events, and last event ID).
+ */
+export function inspectCassette(jsonl: string): CassetteInspection {
+  const { meta, chunks } = parseCassette(jsonl);
+  const events: SSEEvent[] = [];
+  let commentCount = 0;
+  let totalBytes = 0;
+  let durationMs = 0;
+
+  const parser = createSSEParser({
+    onEvent: (evt) => events.push(evt),
+    onComment: () => {
+      commentCount++;
+    },
+  });
+
+  for (const chunk of chunks) {
+    const bytes = new Uint8Array(Buffer.from(chunk.dataBase64, 'base64'));
+    totalBytes += bytes.byteLength;
+    if (chunk.offsetMs > durationMs) {
+      durationMs = chunk.offsetMs;
+    }
+    parser.feed(bytes);
+  }
+  parser.flush();
+
+  return {
+    method: meta.method,
+    path: meta.path,
+    statusCode: meta.statusCode,
+    recordedAt: meta.recordedAt,
+    requestHeaders: meta.requestHeaders,
+    responseHeaders: meta.responseHeaders,
+    chunkCount: chunks.length,
+    totalBytes,
+    durationMs,
+    eventCount: events.length,
+    commentCount,
+    lastEventId: parser.lastEventId,
+    events,
+  };
 }
 
 async function readRequestBody(req: IncomingMessage): Promise<Buffer> {

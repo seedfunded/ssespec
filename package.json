@@ -1,6 +1,6 @@
 {
   "name": "ssespec",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency SSE (text/event-stream) parser, OpenAI/Anthropic/Gemini/MCP fixture server, recorder/replay proxy, and chaos test harness.",
   "keywords": [
     "sse",
@@ -58,6 +58,11 @@
       "types": "./dist/esm/chaos/index.d.ts",
       "import": "./dist/esm/chaos/index.js",
       "require": "./dist/cjs/index.cjs"
+    },
+    "./client": {
+      "types": "./dist/esm/client/index.d.ts",
+      "import": "./dist/esm/client/index.js",
+      "require": "./dist/cjs/client/index.cjs"
     }
   },
   "files": [

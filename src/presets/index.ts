@@ -9,6 +9,7 @@ import type {
 export const SUPPORTED_PRESETS: readonly SSEPresetName[] = [
   'generic',
   'openai',
+  'openai-responses',
   'anthropic',
   'gemini',
   'mcp',
@@ -22,8 +23,9 @@ const DEFAULT_TOKENS = ['Hello', ' from', ' ssespec', ' —', ' streaming', ' ve
 const DEFAULT_UTF8_TOKENS = ['Hello', ' 🚀', ' ঢাকা', ' /', ' 東京', ' /', ' café!'];
 
 /**
- * Generates realistic offline SSE event fixtures for OpenAI, Anthropic, Gemini,
- * MCP Streamable HTTP, or Generic EventSource streams.
+ * Generates realistic offline SSE event fixtures for OpenAI Chat Completions,
+ * OpenAI Responses API, Anthropic Messages (text, thinking, tool-use, error),
+ * Gemini, MCP Streamable HTTP, or Generic EventSource streams.
  */
 export function createSSEFixture(
   preset: SSEPresetName,
@@ -72,8 +74,92 @@ export function createSSEFixture(
       return frames;
     }
 
+    case 'openai-responses': {
+      const model = options.model ?? 'gpt-4.1-mini';
+      const responseId = 'resp_ssespec_001';
+      const itemId = 'msg_ssespec_001';
+      const fullText = tokens.join('');
+      let seq = 0;
+
+      const frames: SSEEventInput[] = [
+        {
+          event: 'response.created',
+          ...(options.retryMs !== undefined ? { retry: options.retryMs } : {}),
+          data: JSON.stringify({
+            type: 'response.created',
+            sequence_number: seq++,
+            response: {
+              id: responseId,
+              object: 'response',
+              status: 'in_progress',
+              model,
+              output: [],
+            },
+          }),
+        },
+        {
+          event: 'response.output_item.added',
+          data: JSON.stringify({
+            type: 'response.output_item.added',
+            sequence_number: seq++,
+            output_index: 0,
+            item: { id: itemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+          }),
+        },
+        {
+          event: 'response.content_block.added',
+          data: JSON.stringify({
+            type: 'response.content_part.added',
+            sequence_number: seq++,
+            item_id: itemId,
+            output_index: 0,
+            content_index: 0,
+            part: { type: 'output_text', text: '' },
+          }),
+        },
+        ...tokens.map((token) => ({
+          event: 'response.output_text.delta',
+          data: JSON.stringify({
+            type: 'response.output_text.delta',
+            sequence_number: seq++,
+            item_id: itemId,
+            output_index: 0,
+            content_index: 0,
+            delta: token,
+          }),
+        })),
+        {
+          event: 'response.output_text.done',
+          data: JSON.stringify({
+            type: 'response.output_text.done',
+            sequence_number: seq++,
+            item_id: itemId,
+            output_index: 0,
+            content_index: 0,
+            text: fullText,
+          }),
+        },
+        {
+          event: 'response.completed',
+          data: JSON.stringify({
+            type: 'response.completed',
+            sequence_number: seq++,
+            response: {
+              id: responseId,
+              object: 'response',
+              status: 'completed',
+              model,
+              usage: { input_tokens: 18, output_tokens: tokens.length, total_tokens: 18 + tokens.length },
+            },
+          }),
+        },
+      ];
+      return frames;
+    }
+
     case 'anthropic': {
       const model = options.model ?? 'claude-sonnet-4-20250514';
+      const mode = options.anthropicMode ?? 'text';
       const frames: SSEEventInput[] = [
         {
           event: 'message_start',
@@ -91,11 +177,62 @@ export function createSSEFixture(
             },
           }),
         },
+      ];
+
+      if (mode === 'error') {
+        frames.push({
+          event: 'error',
+          data: JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'overloaded_error',
+              message: 'Overloaded',
+            },
+          }),
+        });
+        return frames;
+      }
+
+      if (mode === 'thinking') {
+        frames.push(
+          {
+            event: 'content_block_start',
+            data: JSON.stringify({
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'thinking', thinking: '' },
+            }),
+          },
+          {
+            event: 'content_block_delta',
+            data: JSON.stringify({
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'thinking_delta', thinking: 'Verifying SSE frame boundaries...' },
+            }),
+          },
+          {
+            event: 'content_block_delta',
+            data: JSON.stringify({
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'signature_delta', signature: 'sig_ssespec_verified' },
+            }),
+          },
+          {
+            event: 'content_block_stop',
+            data: JSON.stringify({ type: 'content_block_stop', index: 0 }),
+          }
+        );
+      }
+
+      const textIndex = mode === 'thinking' ? 1 : 0;
+      frames.push(
         {
           event: 'content_block_start',
           data: JSON.stringify({
             type: 'content_block_start',
-            index: 0,
+            index: textIndex,
             content_block: { type: 'text', text: '' },
           }),
         },
@@ -107,27 +244,65 @@ export function createSSEFixture(
           event: 'content_block_delta',
           data: JSON.stringify({
             type: 'content_block_delta',
-            index: 0,
+            index: textIndex,
             delta: { type: 'text_delta', text: token },
           }),
         })),
         {
           event: 'content_block_stop',
-          data: JSON.stringify({ type: 'content_block_stop', index: 0 }),
-        },
+          data: JSON.stringify({ type: 'content_block_stop', index: textIndex }),
+        }
+      );
+
+      if (mode === 'tool-use') {
+        const toolIndex = textIndex + 1;
+        frames.push(
+          {
+            event: 'content_block_start',
+            data: JSON.stringify({
+              type: 'content_block_start',
+              index: toolIndex,
+              content_block: { type: 'tool_use', id: 'toolu_ssespec_01', name: 'probe_sse', input: {} },
+            }),
+          },
+          {
+            event: 'content_block_delta',
+            data: JSON.stringify({
+              type: 'content_block_delta',
+              index: toolIndex,
+              delta: { type: 'input_json_delta', partial_json: '{"preset":' },
+            }),
+          },
+          {
+            event: 'content_block_delta',
+            data: JSON.stringify({
+              type: 'content_block_delta',
+              index: toolIndex,
+              delta: { type: 'input_json_delta', partial_json: '"mcp"}' },
+            }),
+          },
+          {
+            event: 'content_block_stop',
+            data: JSON.stringify({ type: 'content_block_stop', index: toolIndex }),
+          }
+        );
+      }
+
+      frames.push(
         {
           event: 'message_delta',
           data: JSON.stringify({
             type: 'message_delta',
-            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            delta: { stop_reason: mode === 'tool-use' ? 'tool_use' : 'end_turn', stop_sequence: null },
             usage: { output_tokens: tokens.length },
           }),
         },
         {
           event: 'message_stop',
           data: JSON.stringify({ type: 'message_stop' }),
-        },
-      ];
+        }
+      );
+
       return frames;
     }
 
@@ -205,7 +380,7 @@ export function createSSEFixture(
 
 /**
  * Validates a parsed sequence of SSE events against the wire protocol contract
- * of the chosen preset (OpenAI, Anthropic, Gemini, MCP Streamable HTTP, or Generic).
+ * of the chosen preset (OpenAI, OpenAI Responses, Anthropic, Gemini, MCP, or Generic).
  */
 export function validateSSEStream(
   preset: SSEPresetName,
@@ -214,6 +389,7 @@ export function validateSSEStream(
   const errors: string[] = [];
   const warnings: string[] = [];
   const textParts: string[] = [];
+  const thinkingParts: string[] = [];
 
   if (events.length === 0) {
     errors.push('Stream emitted 0 SSE events.');
@@ -268,27 +444,79 @@ export function validateSSEStream(
       break;
     }
 
+    case 'openai-responses': {
+      let sawCreated = false;
+      let sawTerminal = false;
+      let lastSeq = -1;
+
+      for (let i = 0; i < events.length; i++) {
+        const evt = events[i]!;
+        try {
+          const parsed = JSON.parse(evt.data) as {
+            type?: string;
+            sequence_number?: number;
+            delta?: string;
+          };
+          if (parsed.type === 'response.created') sawCreated = true;
+          if (
+            parsed.type === 'response.completed' ||
+            parsed.type === 'response.failed' ||
+            parsed.type === 'response.incomplete' ||
+            parsed.type === 'error'
+          ) {
+            sawTerminal = true;
+          }
+          if (typeof parsed.sequence_number === 'number') {
+            if (parsed.sequence_number <= lastSeq) {
+              errors.push(
+                `Event #${i}: out-of-order sequence_number ${parsed.sequence_number} (previous ${lastSeq}).`
+              );
+            }
+            lastSeq = parsed.sequence_number;
+          }
+          if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string') {
+            textParts.push(parsed.delta);
+          }
+        } catch (err) {
+          errors.push(`Event #${i}: invalid JSON payload (${(err as Error).message}).`);
+        }
+      }
+
+      if (!sawCreated) errors.push('Missing "response.created" event.');
+      if (!sawTerminal) errors.push('Missing terminal event ("response.completed", "response.failed", or "error").');
+      break;
+    }
+
     case 'anthropic': {
       let sawStart = false;
       let sawStop = false;
+      let sawError = false;
 
       for (let i = 0; i < events.length; i++) {
         const evt = events[i]!;
         if (evt.event === 'message_start') sawStart = true;
         if (evt.event === 'message_stop') sawStop = true;
+        if (evt.event === 'error') sawError = true;
 
         try {
           const parsed = JSON.parse(evt.data) as {
             type?: string;
-            delta?: { type?: string; text?: string };
+            delta?: { type?: string; text?: string; thinking?: string; partial_json?: string };
           };
           if (parsed.type && evt.event !== 'message' && parsed.type !== evt.event) {
             errors.push(
               `Event #${i}: SSE event "${evt.event}" does not match JSON type "${parsed.type}".`
             );
           }
-          if (parsed.type === 'content_block_delta' && typeof parsed.delta?.text === 'string') {
-            textParts.push(parsed.delta.text);
+          if (parsed.type === 'content_block_delta') {
+            if (parsed.delta?.type === 'text_delta' && typeof parsed.delta.text === 'string') {
+              textParts.push(parsed.delta.text);
+            } else if (
+              parsed.delta?.type === 'thinking_delta' &&
+              typeof parsed.delta.thinking === 'string'
+            ) {
+              thinkingParts.push(parsed.delta.thinking);
+            }
           }
         } catch (err) {
           errors.push(`Event #${i}: invalid JSON payload (${(err as Error).message}).`);
@@ -296,7 +524,12 @@ export function validateSSEStream(
       }
 
       if (!sawStart) errors.push('Missing "message_start" event.');
-      if (!sawStop) errors.push('Missing "message_stop" terminal event.');
+      if (!sawStop && !sawError) {
+        errors.push('Missing terminal "message_stop" (or "error") event.');
+      }
+      if (sawError && !sawStop) {
+        warnings.push('Stream terminated via mid-stream "error" event without "message_stop".');
+      }
       break;
     }
 
@@ -402,5 +635,6 @@ export function validateSSEStream(
     errors,
     warnings,
     reconstructedText: textParts.join(''),
+    ...(thinkingParts.length > 0 ? { reconstructedThinking: thinkingParts.join('') } : {}),
   };
 }

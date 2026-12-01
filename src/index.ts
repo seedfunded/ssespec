@@ -26,8 +26,10 @@ export {
   redactHeaders,
   serializeCassette,
   parseCassette,
+  inspectCassette,
   startRecordProxy,
   startReplayServer,
   type RunningServerHandle,
 } from './recorder/index.js';
 export { startMockSSEServer } from './server/index.js';
+export { connectSSE } from './client/index.js';

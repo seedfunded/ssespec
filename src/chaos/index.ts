@@ -201,6 +201,7 @@ export async function probeSSEEndpoint(options: ProbeOptions): Promise<ProbeResu
 
     statusCode = res.status;
     contentType = res.headers.get('content-type') ?? '';
+    const mcpSessionId = res.headers.get('mcp-session-id') ?? undefined;
 
     checks.push({
       name: 'http-status-2xx',
@@ -282,6 +283,7 @@ export async function probeSSEEndpoint(options: ProbeOptions): Promise<ProbeResu
           headers: {
             ...reqHeaders,
             'Last-Event-ID': firstIdEvent.id,
+            ...(mcpSessionId ? { 'Mcp-Session-Id': mcpSessionId } : {}),
           },
           ...(options.body !== undefined ? { body: options.body } : {}),
           signal: controller.signal,
@@ -325,6 +327,7 @@ export async function probeSSEEndpoint(options: ProbeOptions): Promise<ProbeResu
       passed,
       statusCode,
       contentType,
+      ...(mcpSessionId ? { mcpSessionId } : {}),
       eventCount: events.length,
       commentCount,
       bytesReceived,
