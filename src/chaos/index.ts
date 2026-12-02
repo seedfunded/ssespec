@@ -1,12 +1,14 @@
 import { createSSEParser, encodeSSEEvent } from '../parser/index.js';
-import { validateSSEStream } from '../presets/index.js';
+import { createSSEFixture, validateSSEStream } from '../presets/index.js';
 import type {
   ChaosFaultConfig,
+  CreateSSEResponseOptions,
   ProbeCheck,
   ProbeOptions,
   ProbeResult,
   SSEEvent,
   SSEEventInput,
+  SSEPresetName,
 } from '../types.js';
 
 /**
@@ -157,6 +159,33 @@ export function createChaosSSEStream(
         controller.error(err);
       }
     },
+  });
+}
+
+/**
+ * Creates a standard Web `Response` streaming `text/event-stream` with zero open TCP ports.
+ * Ideal for in-memory `fetch` mocking in Vitest, Jest, MSW, Cloudflare Workers, and Edge tests.
+ */
+export function createSSEResponse(
+  eventsOrPreset: SSEPresetName | readonly SSEEventInput[],
+  options: CreateSSEResponseOptions = {}
+): Response {
+  const events =
+    typeof eventsOrPreset === 'string'
+      ? createSSEFixture(eventsOrPreset, options.fixtureOptions)
+      : eventsOrPreset;
+
+  const stream = createChaosSSEStream(events, options.chaos);
+  const headers: Record<string, string> = {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    ...(options.mcpSessionId ? { 'mcp-session-id': options.mcpSessionId } : {}),
+    ...options.headers,
+  };
+
+  return new Response(stream, {
+    status: options.status ?? 200,
+    headers,
   });
 }
 

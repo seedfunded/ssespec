@@ -12,6 +12,8 @@ import type {
   SSEEvent,
 } from '../types.js';
 
+const DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024; // 10 MiB
+
 const DEFAULT_SENSITIVE_HEADER_PATTERNS = [
   'authorization',
   'proxy-authorization',
@@ -26,6 +28,18 @@ const DEFAULT_SENSITIVE_HEADER_PATTERNS = [
   'x-api-key',
   'anthropic-api-key',
   'openai-organization',
+];
+
+const SENSITIVE_QUERY_PARAM_PATTERNS = [
+  'key',
+  'api_key',
+  'apikey',
+  'token',
+  'access_token',
+  'secret',
+  'auth',
+  'password',
+  'signature',
 ];
 
 export function isSensitiveHeader(name: string, extraRedact: readonly string[] = []): boolean {
@@ -50,6 +64,28 @@ export function redactHeaders(
     out[key.toLowerCase()] = isSensitiveHeader(key, extraRedact) ? '[REDACTED]' : value;
   }
   return out;
+}
+
+/**
+ * Redacts sensitive query string parameters (e.g. Gemini `?key=AIza...`, `?api_key=...`, `?token=...`)
+ * before persisting recorded paths to `.sse.jsonl` cassettes.
+ */
+export function redactUrlQuerySecrets(pathnameWithSearch: string): string {
+  const qIndex = pathnameWithSearch.indexOf('?');
+  if (qIndex === -1) return pathnameWithSearch;
+  const pathname = pathnameWithSearch.slice(0, qIndex);
+  const params = new URLSearchParams(pathnameWithSearch.slice(qIndex + 1));
+  let modified = false;
+
+  for (const [key] of params.entries()) {
+    const lower = key.toLowerCase();
+    if (SENSITIVE_QUERY_PARAM_PATTERNS.some((p) => lower === p || lower.includes(p))) {
+      params.set(key, '[REDACTED]');
+      modified = true;
+    }
+  }
+
+  return modified ? `${pathname}?${params.toString()}` : pathnameWithSearch;
 }
 
 export function serializeCassette(records: readonly CassetteRecord[]): string {
@@ -129,10 +165,16 @@ export function inspectCassette(jsonl: string): CassetteInspection {
   };
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
+async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const parts: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    parts.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new RangeError(`Request body exceeded maximum size of ${maxBytes} bytes.`);
+    }
+    parts.push(buf);
   }
   return Buffer.concat(parts);
 }
@@ -146,19 +188,38 @@ export interface RunningServerHandle {
 
 /**
  * Starts a transparent local SSE recording proxy that forwards requests to `upstream`,
- * streams bytes back to the client in real time, and saves a header-redacted `.sse.jsonl`
- * cassette preserving exact chunk timing and UTF-8 byte boundaries.
+ * streams bytes back to the client in real time, and saves a header- and query-redacted
+ * `.sse.jsonl` cassette preserving exact chunk timing and UTF-8 byte boundaries.
+ *
+ * Security: enforces strict upstream origin matching (rejects absolute/protocol-relative
+ * URLs to prevent open-proxy SSRF) and bounds incoming request body size.
  */
 export async function startRecordProxy(options: RecorderOptions): Promise<RunningServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
+  const maxBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
+  const upstreamUrl = new URL(options.upstream);
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      const targetUrl = new URL(req.url ?? '/', options.upstream);
+      const rawReqUrl = req.url ?? '/';
+      // Prevent open-proxy / SSRF bypass via absolute URLs or protocol-relative paths (`//evil.com`)
+      if (!rawReqUrl.startsWith('/') || rawReqUrl.startsWith('//')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid relative request path.' }));
+        return;
+      }
+
+      const targetUrl = new URL(rawReqUrl, upstreamUrl);
+      if (targetUrl.origin !== upstreamUrl.origin) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cross-origin proxy requests are not allowed.' }));
+        return;
+      }
+
       const bodyBuffer =
         req.method && req.method !== 'GET' && req.method !== 'HEAD'
-          ? await readRequestBody(req)
+          ? await readRequestBody(req, maxBodyBytes)
           : undefined;
 
       const forwardHeaders: Record<string, string> = {};
@@ -191,7 +252,7 @@ export async function startRecordProxy(options: RecorderOptions): Promise<Runnin
           version: 1,
           recordedAt: new Date().toISOString(),
           method: req.method ?? 'GET',
-          path: targetUrl.pathname + targetUrl.search,
+          path: redactUrlQuerySecrets(targetUrl.pathname + targetUrl.search),
           statusCode: upstreamRes.status,
           requestHeaders: redactHeaders(req.headers, options.redactHeaders),
           responseHeaders: redactHeaders(responseHeadersObj, options.redactHeaders),
@@ -221,8 +282,9 @@ export async function startRecordProxy(options: RecorderOptions): Promise<Runnin
       res.end();
       await writeFile(options.outputFile, serializeCassette(records), 'utf8');
     } catch (err) {
+      const status = err instanceof RangeError ? 413 : 502;
       if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json' });
+        res.writeHead(status, { 'content-type': 'application/json' });
       }
       res.end(JSON.stringify({ error: (err as Error).message }));
     }
@@ -241,6 +303,7 @@ export async function startRecordProxy(options: RecorderOptions): Promise<Runnin
     url: `http://${host}:${boundPort}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };
@@ -315,6 +378,7 @@ export async function startReplayServer(options: ReplayerOptions): Promise<Runni
     url: `http://${host}:${boundPort}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

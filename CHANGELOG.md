@@ -2,6 +2,24 @@
 
 All notable changes to `ssespec` are documented in this file.
 
+## [1.2.0] - 2026-12-03
+
+### Security & Hardening
+- **Bounded SSE parser memory (`CVE-2026-109924` class DoS defense) & O(N) linear scaling:** Replaced `lineBuffer +=` with an O(N) fragment-array buffer (`lineChunks`) to eliminate O(N²) slowdown on large multi-chunk frames, and added configurable `limits` (`maxLineLength`, `maxDataFields`, `maxEventSize`) to `createSSEParser`, `parseSSEText`, `parseSSEStream`, and `createSSETransformStream`.
+- **Blocked open-proxy SSRF bypass in `startRecordProxy`:** Enforced strict relative-path and same-origin validation against `options.upstream`, rejecting absolute/protocol-relative URLs (`https://evil.com`, `//evil.com`) with HTTP `400`, plus a configurable `maxRequestBodyBytes` cap (HTTP `413`).
+- **Query-string secret redaction (`redactUrlQuerySecrets`):** Automatically redacts `?key=`, `?api_key=`, `?token=`, `?secret=`, and `?auth=` query parameters before saving `.sse.jsonl` cassettes (prevents Gemini API key leaks in recordings).
+- **Hardened `connectSSE()`:** Eliminated `lastEventId` CRLF injection vector via validated `initialLastEventId`, added default `Content-Type: text/event-stream` validation (fails fast on HTML error/login pages), and added `Retry-After` header support on HTTP `429`/`503`.
+
+### Added
+- **`createSSEResponse(eventsOrPreset, options)`:** Zero-port Web `Response` factory for in-memory `fetch` mocking in Vitest, Jest, MSW, Cloudflare Workers, and Edge tests.
+- **`onOpen(response)` lifecycle hook** on `connectSSE()` for inspecting HTTP status and headers before consuming events.
+- **`handle.requests` inspection array** on `startMockSSEServer()` so tests can assert exact client methods, headers (`Last-Event-ID`, `Mcp-Session-Id`), and POST bodies.
+- **CLI polish:** Added `-v`/`--version`, `--flag=value` syntax support, and `--max-events <n>` on `ssespec probe`.
+
+### Fixed
+- Fixed `openai-responses` fixture event name mismatch (`response.content_block.added` -> `response.content_part.added`) and enforced `event === JSON type` validation in `validateSSEStream('openai-responses', ...)`.
+- Added `server.closeAllConnections()` to `startMockSSEServer`, `startRecordProxy`, and `startReplayServer` so keep-alive sockets never hang test teardown.
+
 ## [1.1.0] - 2026-12-01
 
 ### Added

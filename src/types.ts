@@ -25,10 +25,23 @@ export interface SSEEventInput {
   comment?: string;
 }
 
+export interface SSEParserLimits {
+  /** Maximum characters allowed in a single unfinished SSE line (default: 1 MiB). */
+  maxLineLength?: number;
+  /** Maximum number of `data:` lines buffered in a single event before dispatch (default: 100,000). */
+  maxDataFields?: number;
+  /** Maximum total characters buffered in a single event payload (default: 16 MiB). */
+  maxEventSize?: number;
+}
+
 export interface SSEParserCallbacks {
   onEvent: (event: SSEEvent) => void;
   onComment?: (comment: string) => void;
   onRetry?: (retryMs: number) => void;
+  /** Optional initial Last-Event-ID value (validated against CR/LF/NULL). */
+  initialLastEventId?: string;
+  /** Memory safety limits to prevent CVE-2026-109924-style unbounded parser DoS. */
+  limits?: SSEParserLimits;
 }
 
 export interface SSEParser {
@@ -99,6 +112,19 @@ export interface ChaosFaultConfig {
   corruptJsonAtIndex?: number;
 }
 
+export interface CreateSSEResponseOptions {
+  /** HTTP status code (default: 200). */
+  status?: number;
+  /** Extra HTTP response headers (merged over standard SSE headers). */
+  headers?: Record<string, string>;
+  /** Optional chaos mutations/fragmentation applied to the response stream. */
+  chaos?: ChaosFaultConfig;
+  /** Optional preset fixture options when passing a preset name. */
+  fixtureOptions?: PresetFixtureOptions;
+  /** Optional Mcp-Session-Id response header. */
+  mcpSessionId?: string;
+}
+
 export interface ProbeOptions {
   url: string;
   method?: 'GET' | 'POST';
@@ -149,8 +175,14 @@ export interface ConnectSSEOptions {
   maxRetryMs?: number;
   /** Optional initial Last-Event-ID to send on the first request. */
   lastEventId?: string;
+  /** Require `Content-Type: text/event-stream` on 2xx responses (default: true). */
+  validateContentType?: boolean;
+  /** Memory safety limits forwarded to the internal SSE parser. */
+  parserLimits?: SSEParserLimits;
   /** Custom fetch implementation (defaults to globalThis.fetch). */
   fetch?: typeof globalThis.fetch;
+  /** Lifecycle hook called when an HTTP response is received (before reading events). */
+  onOpen?: (response: Response) => void | Promise<void>;
   /** Return true when the stream has reached a logical terminal event and should NOT reconnect. */
   stopOn?: (event: SSEEvent) => boolean;
   /** Called whenever a reconnect attempt is scheduled. */
@@ -198,6 +230,13 @@ export interface CassetteInspection {
   events: SSEEvent[];
 }
 
+export interface RecordedRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
 export interface MockServerOptions {
   host?: string;
   port?: number;
@@ -220,6 +259,8 @@ export interface RecorderOptions {
   port?: number;
   /** Extra header names (lowercase) to redact in addition to built-in sensitive headers. */
   redactHeaders?: string[];
+  /** Maximum request body bytes accepted by the proxy (default: 10 MiB). */
+  maxRequestBodyBytes?: number;
 }
 
 export interface ReplayerOptions {

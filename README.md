@@ -69,6 +69,24 @@ console.log(result.passed, result.checks);
 await server.close();
 ```
 
+### 4. Zero-port in-memory `Response` mocking (Vitest / Jest / Edge / Workers)
+
+```ts
+import { createSSEResponse } from "ssespec";
+
+// Mock fetch() in unit tests without opening any TCP ports
+const response = createSSEResponse("openai-responses", {
+  chaos: { splitBytes: 1, prependBom: true },
+  fixtureOptions: { includeUtf8: true },
+});
+```
+
+## Security & Reliability Guarantees
+
+- **O(N) bounded parser (`limits`):** Fragment-array line buffering prevents O(N^2) blowups on large multi-chunk frames; default `maxLineLength` (1 MiB), `maxDataFields` (100k), and `maxEventSize` (16 MiB) defend against unbounded memory DoS.
+- **Safe recording proxy:** Strict same-origin relative-path enforcement blocks open-proxy SSRF, bounds request body size, and automatically redacts both sensitive headers and query secrets (`?key=`, `?api_key=`, `?token=`).
+- **Fail-fast client (`connectSSE`):** Validates `Content-Type: text/event-stream`, rejects CR/LF/NULL in `lastEventId`, respects `Retry-After` on HTTP 429/503, and exposes `onOpen(response)`.
+
 ## CLI Usage (`npx ssespec`)
 
 ```bash

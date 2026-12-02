@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { buildChaosPayloadBytes, sliceIntoChaosChunks } from '../chaos/index.js';
 import { createSSEFixture } from '../presets/index.js';
 import type { RunningServerHandle } from '../recorder/index.js';
-import type { MockServerOptions, SSEEventInput } from '../types.js';
+import type { MockServerOptions, RecordedRequest, SSEEventInput } from '../types.js';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -18,22 +18,26 @@ function sliceAfterLastEventId(
   return { remaining: events.slice(idx + 1), resumed: true };
 }
 
+export interface MockServerHandle extends RunningServerHandle {
+  /** All incoming HTTP requests received by this mock server (for test assertions). */
+  readonly requests: RecordedRequest[];
+}
+
 /**
  * Starts a zero-dependency local SSE mock & chaos server.
  * Supports GET/POST, CORS, Last-Event-ID resumption, Mcp-Session-Id, preset fixtures,
- * and byte-level chaos. When `chaos.dropAfterEvents` and `supportResumption` are both
- * enabled, the initial connection drops after N events and a resumed `Last-Event-ID`
- * request delivers the remaining events cleanly.
+ * request inspection (`handle.requests`), and byte-level chaos.
  */
 export async function startMockSSEServer(
   options: MockServerOptions = {}
-): Promise<RunningServerHandle> {
+): Promise<MockServerHandle> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
   const preset = options.preset ?? 'generic';
   const delayMs = options.delayMs ?? 0;
   const supportResumption = options.supportResumption ?? true;
   const baseEvents = options.events ?? createSSEFixture(preset);
+  const requests: RecordedRequest[] = [];
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     if (req.method === 'OPTIONS') {
@@ -46,12 +50,25 @@ export async function startMockSSEServer(
       return;
     }
 
-    // Drain any POST body so clients do not encounter ECONNRESET
+    const bodyChunks: Buffer[] = [];
     if (req.method === 'POST' || req.method === 'PUT') {
-      for await (const _chunk of req) {
-        // intentionally drained
+      for await (const chunk of req) {
+        bodyChunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
       }
     }
+
+    const flatHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined) continue;
+      flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v;
+    }
+
+    requests.push({
+      method: req.method ?? 'GET',
+      url: req.url ?? '/',
+      headers: flatHeaders,
+      body: Buffer.concat(bodyChunks).toString('utf8'),
+    });
 
     const rawLastId = req.headers['last-event-id'];
     const lastEventId = Array.isArray(rawLastId) ? rawLastId[0] : rawLastId;
@@ -74,7 +91,6 @@ export async function startMockSSEServer(
     res.writeHead(200, headers);
 
     if (options.chaos) {
-      // If client is resuming via Last-Event-ID, don't re-apply dropAfterEvents
       const effectiveChaos = resumed
         ? { ...options.chaos, dropAfterEvents: undefined }
         : options.chaos;
@@ -110,8 +126,10 @@ export async function startMockSSEServer(
     server,
     port: boundPort,
     url: `http://${host}:${boundPort}`,
+    requests,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        server.closeAllConnections?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

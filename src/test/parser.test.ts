@@ -145,4 +145,33 @@ describe('ssespec — WHATWG SSE parser & encoder', () => {
     assert.equal(events[0]?.data, 'hello');
     assert.equal(events[1]?.data, 'world');
   });
+
+  it('enforces maxLineLength, maxDataFields, and maxEventSize bounds against memory DoS', () => {
+    assert.throws(
+      () => parseSSEText('data: ' + 'x'.repeat(200) + '\n\n', { maxLineLength: 64 }),
+      RangeError
+    );
+
+    const manyFields = 'data: a\n'.repeat(15) + '\n';
+    assert.throws(
+      () => parseSSEText(manyFields, { maxDataFields: 10 }),
+      RangeError
+    );
+
+    assert.throws(
+      () => parseSSEText('data: 1234567890\ndata: 1234567890\n\n', { maxEventSize: 12 }),
+      RangeError
+    );
+  });
+
+  it('validates initialLastEventId against CR/LF/NULL injection', () => {
+    assert.throws(
+      () => createSSEParser({ onEvent: () => {}, initialLastEventId: 'ok\ndata: injected' }),
+      /CR or LF/
+    );
+    assert.throws(
+      () => createSSEParser({ onEvent: () => {}, initialLastEventId: 'bad\0id' }),
+      /NULL/
+    );
+  });
 });

@@ -18,12 +18,14 @@ export {
   buildChaosPayloadBytes,
   sliceIntoChaosChunks,
   createChaosSSEStream,
+  createSSEResponse,
   probeSSEEndpoint,
   formatProbeJUnit,
 } from './chaos/index.js';
 export {
   isSensitiveHeader,
   redactHeaders,
+  redactUrlQuerySecrets,
   serializeCassette,
   parseCassette,
   inspectCassette,
@@ -31,5 +33,5 @@ export {
   startReplayServer,
   type RunningServerHandle,
 } from './recorder/index.js';
-export { startMockSSEServer } from './server/index.js';
+export { startMockSSEServer, type MockServerHandle } from './server/index.js';
 export { connectSSE } from './client/index.js';

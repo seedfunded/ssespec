@@ -1,33 +1,80 @@
-import type { SSEEvent, SSEEventInput, SSEParser, SSEParserCallbacks } from '../types.js';
+import type {
+  SSEEvent,
+  SSEEventInput,
+  SSEParser,
+  SSEParserCallbacks,
+  SSEParserLimits,
+} from '../types.js';
 
 const CR = 0x0d;
 const LF = 0x0a;
 
+const DEFAULT_MAX_LINE_LENGTH = 1024 * 1024; // 1 MiB
+const DEFAULT_MAX_DATA_FIELDS = 100_000;
+const DEFAULT_MAX_EVENT_SIZE = 16 * 1024 * 1024; // 16 MiB
+
+function assertValidLastEventId(id: string): void {
+  if (id.includes('\r') || id.includes('\n')) {
+    throw new Error('SSE "id" field cannot contain CR or LF characters.');
+  }
+  if (id.includes('\0')) {
+    throw new Error('SSE "id" field cannot contain U+0000 NULL.');
+  }
+}
+
 /**
  * Creates an incremental, spec-compliant WHATWG HTML 9.2.6 Server-Sent Events parser.
  *
- * Handles:
- * - Arbitrary chunk boundaries (including 1-byte chunks and split multi-byte UTF-8 characters)
- * - \r\n, \r, and \n line endings
- * - Leading UTF-8 BOM (U+FEFF) stripping
- * - Single leading U+0020 space removal after field colon
- * - Multi-line `data:` concatenation with `\n`
- * - `id:` persistence and rejection of values containing U+0000 NULL
- * - `retry:` strict ASCII-digit validation
- * - `:comment` lines
+ * Security & performance guarantees:
+ * - Strict O(N) linear parsing via fragment-array line buffering (avoids O(N²) string concat
+ *   on large multi-chunk frames)
+ * - Configurable memory bounds (`maxLineLength`, `maxDataFields`, `maxEventSize`) to defend
+ *   against unbounded line/field memory exhaustion (CVE-2026-109924 class DoS)
+ * - Handles arbitrary 1-byte / mid-UTF-8 chunk splits, \r\n / \r / \n, leading UTF-8 BOM,
+ *   multi-line `data:`, persistent `id:` (ignoring U+0000), strict ASCII `retry:`, and `:comments`.
  */
 export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
   const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+  const maxLineLength = callbacks.limits?.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
+  const maxDataFields = callbacks.limits?.maxDataFields ?? DEFAULT_MAX_DATA_FIELDS;
+  const maxEventSize = callbacks.limits?.maxEventSize ?? DEFAULT_MAX_EVENT_SIZE;
+
+  let initialId = '';
+  if (callbacks.initialLastEventId !== undefined && callbacks.initialLastEventId.length > 0) {
+    assertValidLastEventId(callbacks.initialLastEventId);
+    initialId = callbacks.initialLastEventId;
+  }
 
   let isFirstChunk = true;
-  let lineBuffer = '';
+  let lineChunks: string[] = [];
+  let lineLength = 0;
   let trailingCR = false;
 
   let eventType = '';
   let dataLines: string[] = [];
+  let eventDataSize = 0;
   let hasData = false;
-  let lastEventId = '';
+  let lastEventId = initialId;
   let pendingRetry: number | undefined;
+
+  function appendLineFragment(fragment: string): void {
+    if (fragment.length === 0) return;
+    lineLength += fragment.length;
+    if (lineLength > maxLineLength) {
+      throw new RangeError(
+        `SSE line length exceeded limit of ${maxLineLength} characters.`
+      );
+    }
+    lineChunks.push(fragment);
+  }
+
+  function consumeLineBuffer(): string {
+    if (lineChunks.length === 0) return '';
+    const line = lineChunks.length === 1 ? lineChunks[0]! : lineChunks.join('');
+    lineChunks = [];
+    lineLength = 0;
+    return line;
+  }
 
   function dispatchEvent(): void {
     if (!hasData) {
@@ -45,6 +92,7 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
 
     eventType = '';
     dataLines = [];
+    eventDataSize = 0;
     hasData = false;
     pendingRetry = undefined;
 
@@ -58,7 +106,6 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
     }
 
     if (line.charCodeAt(0) === 0x3a) {
-      // Comment line starting with ':'
       const commentText = line.startsWith(': ') ? line.slice(2) : line.slice(1);
       callbacks.onComment?.(commentText);
       return;
@@ -84,6 +131,17 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
         eventType = value;
         break;
       case 'data':
+        if (dataLines.length >= maxDataFields) {
+          throw new RangeError(
+            `SSE event exceeded maximum of ${maxDataFields} data fields without a blank-line terminator.`
+          );
+        }
+        eventDataSize += value.length + (dataLines.length > 0 ? 1 : 0);
+        if (eventDataSize > maxEventSize) {
+          throw new RangeError(
+            `SSE event payload exceeded limit of ${maxEventSize} characters.`
+          );
+        }
         dataLines.push(value);
         hasData = true;
         break;
@@ -132,9 +190,19 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
       }
 
       if (code === CR || code === LF) {
-        lineBuffer += input.slice(start, i);
-        processLine(lineBuffer);
-        lineBuffer = '';
+        let line: string;
+        if (lineChunks.length === 0) {
+          line = input.slice(start, i);
+          if (line.length > maxLineLength) {
+            throw new RangeError(
+              `SSE line length exceeded limit of ${maxLineLength} characters.`
+            );
+          }
+        } else {
+          appendLineFragment(input.slice(start, i));
+          line = consumeLineBuffer();
+        }
+        processLine(line);
 
         if (code === CR) {
           if (i + 1 < input.length) {
@@ -150,7 +218,7 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
     }
 
     if (start < input.length) {
-      lineBuffer += input.slice(start);
+      appendLineFragment(input.slice(start));
     }
   }
 
@@ -169,20 +237,20 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
       if (tail.length > 0) {
         processText(tail);
       }
-      if (lineBuffer.length > 0) {
-        processLine(lineBuffer);
-        lineBuffer = '';
+      if (lineChunks.length > 0) {
+        processLine(consumeLineBuffer());
       }
-      // Note: Per WHATWG spec, an unterminated event without trailing blank line is NOT dispatched,
-      // so we intentionally leave pending state unless a blank line terminates the event.
+      // Per WHATWG spec, an unterminated event without a trailing blank line is NOT dispatched.
     },
 
     reset(): void {
       isFirstChunk = true;
-      lineBuffer = '';
+      lineChunks = [];
+      lineLength = 0;
       trailingCR = false;
       eventType = '';
       dataLines = [];
+      eventDataSize = 0;
       hasData = false;
       lastEventId = '';
       pendingRetry = undefined;
@@ -197,12 +265,16 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
 /**
  * Synchronously parses a complete SSE string into an array of SSEEvent objects.
  */
-export function parseSSEText(input: string): { events: SSEEvent[]; comments: string[] } {
+export function parseSSEText(
+  input: string,
+  limits?: SSEParserLimits
+): { events: SSEEvent[]; comments: string[] } {
   const events: SSEEvent[] = [];
   const comments: string[] = [];
   const parser = createSSEParser({
     onEvent: (event) => events.push(event),
     onComment: (comment) => comments.push(comment),
+    ...(limits ? { limits } : {}),
   });
   parser.feed(input);
   parser.flush();
@@ -214,11 +286,13 @@ export function parseSSEText(input: string): { events: SSEEvent[]; comments: str
  * and yields spec-compliant SSEEvent objects.
  */
 export async function* parseSSEStream(
-  stream: ReadableStream<Uint8Array | string>
+  stream: ReadableStream<Uint8Array | string>,
+  limits?: SSEParserLimits
 ): AsyncGenerator<SSEEvent, void, undefined> {
   const queue: SSEEvent[] = [];
   const parser = createSSEParser({
     onEvent: (event) => queue.push(event),
+    ...(limits ? { limits } : {}),
   });
 
   const reader = stream.getReader();
@@ -244,13 +318,16 @@ export async function* parseSSEStream(
  * Creates a Web TransformStream that converts raw UTF-8 bytes or strings into SSEEvent objects.
  * Compatible with Node 20+, Bun, Deno, Cloudflare Workers, and Next.js Edge.
  */
-export function createSSETransformStream(): TransformStream<Uint8Array | string, SSEEvent> {
+export function createSSETransformStream(
+  limits?: SSEParserLimits
+): TransformStream<Uint8Array | string, SSEEvent> {
   let parser: SSEParser | undefined;
 
   return new TransformStream<Uint8Array | string, SSEEvent>({
     start(controller) {
       parser = createSSEParser({
         onEvent: (event) => controller.enqueue(event),
+        ...(limits ? { limits } : {}),
       });
     },
     transform(chunk) {
@@ -281,10 +358,7 @@ export function encodeSSEEvent(event: SSEEventInput, lineEnding: '\n' | '\r\n' =
   }
 
   if (event.id !== undefined) {
-    assertSingleLine('id', event.id);
-    if (event.id.includes('\0')) {
-      throw new Error('SSE "id" field cannot contain U+0000 NULL.');
-    }
+    assertValidLastEventId(event.id);
     lines.push(`id: ${event.id}`);
   }
 

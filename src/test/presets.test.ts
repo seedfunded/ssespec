@@ -5,15 +5,19 @@ import {
   SUPPORTED_PRESETS,
   connectSSE,
   createSSEFixture,
+  createSSEResponse,
   encodeSSEStream,
   inspectCassette,
+  parseSSEStream,
   parseSSEText,
+  redactUrlQuerySecrets,
   serializeCassette,
   startMockSSEServer,
+  startRecordProxy,
   validateSSEStream,
 } from '../index.js';
 
-describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS parity', () => {
+describe('ssespec — protocol presets, connectSSE, createSSEResponse, security & CommonJS parity', () => {
   it('generates and validates all 6 protocol presets with UTF-8 payloads', () => {
     for (const preset of SUPPORTED_PRESETS) {
       const fixture = createSSEFixture(preset, { includeUtf8: true });
@@ -63,7 +67,7 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
     assert.ok(validation.reconstructedText.includes('東京'));
   });
 
-  it('validates openai-responses preset and detects out-of-order sequence_number', () => {
+  it('validates openai-responses preset, enforces event/type parity, and detects out-of-order sequence_number', () => {
     const fixture = createSSEFixture('openai-responses', { includeUtf8: true });
     const wire = encodeSSEStream(fixture);
     const { events } = parseSSEText(wire);
@@ -78,6 +82,12 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
     const bad = validateSSEStream('openai-responses', swapped);
     assert.equal(bad.valid, false);
     assert.ok(bad.errors.some((e) => e.includes('out-of-order sequence_number')));
+
+    const mismatched = [...events];
+    mismatched[2] = { ...mismatched[2]!, event: 'wrong.event.name' };
+    const badEvent = validateSSEStream('openai-responses', mismatched);
+    assert.equal(badEvent.valid, false);
+    assert.ok(badEvent.errors.some((e) => e.includes('does not match JSON type')));
   });
 
   it('supports Anthropic thinking, tool-use, and terminal error modes', () => {
@@ -93,7 +103,7 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
     }
   });
 
-  it('connectSSE reconnects with Last-Event-ID after mid-stream drop and captures Mcp-Session-Id', async () => {
+  it('connectSSE reconnects with Last-Event-ID, captures Mcp-Session-Id, calls onOpen, and records mock server requests', async () => {
     const server = await startMockSSEServer({
       preset: 'mcp',
       mcpSessionId: 'mcp-sess-99',
@@ -104,6 +114,7 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
 
     const reconnects: Array<{ attempt: number; lastEventId: string }> = [];
     let capturedSessionId: string | undefined;
+    let openCount = 0;
 
     try {
       const received = [];
@@ -111,6 +122,10 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
         method: 'POST',
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call' }),
         maxRetries: 3,
+        onOpen: (res) => {
+          openCount++;
+          assert.equal(res.status, 200);
+        },
         onSessionId: (id) => {
           capturedSessionId = id;
         },
@@ -130,15 +145,88 @@ describe('ssespec — protocol presets, connectSSE, inspectCassette & CommonJS p
         received.push(evt);
       }
 
+      assert.equal(openCount, 2);
       assert.equal(capturedSessionId, 'mcp-sess-99');
       assert.equal(reconnects.length, 1);
       assert.equal(reconnects[0]?.lastEventId, 'evt-2');
+
+      // Verify MockServerHandle.requests captured both initial + resumed requests cleanly
+      assert.equal(server.requests.length, 2);
+      assert.equal(server.requests[0]?.method, 'POST');
+      assert.equal(server.requests[1]?.headers['last-event-id'], 'evt-2');
+      assert.equal(server.requests[1]?.headers['mcp-session-id'], 'mcp-sess-99');
 
       const validation = validateSSEStream('mcp', received);
       assert.equal(validation.valid, true, validation.errors.join('; '));
       assert.ok(validation.reconstructedText.includes('🚀'));
     } finally {
       await server.close();
+    }
+  });
+
+  it('connectSSE fails fast on non-SSE Content-Type and rejects CRLF in lastEventId', async () => {
+    const htmlFetch = async () =>
+      new Response('<html>Login</html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+
+    await assert.rejects(async () => {
+      for await (const _evt of connectSSE('https://example.test/sse', { fetch: htmlFetch })) {
+        // unreachable
+      }
+    }, /unexpected Content-Type/);
+
+    await assert.rejects(async () => {
+      for await (const _evt of connectSSE('https://example.test/sse', {
+        lastEventId: '1\r\nX-Injected: yes',
+        fetch: htmlFetch,
+      })) {
+        // unreachable
+      }
+    }, /cannot contain CR, LF, or NULL/);
+  });
+
+  it('createSSEResponse builds an in-memory Web Response for zero-port fetch mocking', async () => {
+    const res = createSSEResponse('openai-responses', {
+      mcpSessionId: 'edge-sess-1',
+      fixtureOptions: { includeUtf8: true },
+      chaos: { splitBytes: 2, prependBom: true },
+    });
+
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get('content-type')?.includes('text/event-stream'));
+    assert.equal(res.headers.get('mcp-session-id'), 'edge-sess-1');
+
+    const events = [];
+    for await (const evt of parseSSEStream(res.body!)) {
+      events.push(evt);
+    }
+    const report = validateSSEStream('openai-responses', events);
+    assert.equal(report.valid, true);
+    assert.ok(report.reconstructedText.includes('🚀'));
+  });
+
+  it('redactUrlQuerySecrets redacts API keys and tokens in query strings and recorder blocks SSRF paths', async () => {
+    const safePath = redactUrlQuerySecrets(
+      '/v1beta/models/gemini:streamGenerateContent?alt=sse&key=AIzaSecret123&token=tok999'
+    );
+    assert.equal(safePath.includes('AIzaSecret123'), false);
+    assert.equal(safePath.includes('tok999'), false);
+    assert.ok(safePath.includes('alt=sse'));
+
+    const upstream = await startMockSSEServer({ preset: 'generic' });
+    const proxy = await startRecordProxy({
+      upstream: upstream.url,
+      outputFile: '/tmp/ssespec-ssrf-test-unused.sse.jsonl',
+    });
+
+    try {
+      const res = await fetch(`${proxy.url}//evil.example.com/steal`);
+      assert.equal(res.status, 400);
+    } finally {
+      await proxy.close();
+      await upstream.close();
     }
   });
 

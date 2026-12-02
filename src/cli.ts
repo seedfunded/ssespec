@@ -6,16 +6,22 @@ import { inspectCassette, startRecordProxy, startReplayServer } from './recorder
 import { startMockSSEServer } from './server/index.js';
 import type { ChaosFaultConfig, PresetFixtureOptions, SSEPresetName } from './types.js';
 
-const HELP = `ssespec — Zero-dependency SSE (text/event-stream) mock, record/replay & chaos CLI
+const CLI_VERSION = '1.2.0';
+
+const HELP = `ssespec v${CLI_VERSION} — Zero-dependency SSE (text/event-stream) mock, record/replay & chaos CLI
 
 Usage:
   ssespec serve   [options]             Start an offline SSE mock & chaos server
   ssespec probe   <url> [options]       Probe & validate a live SSE endpoint
   ssespec record  --upstream <url> --out <file> [options]
-                                        Record a live SSE stream (headers auto-redacted)
+                                        Record a live SSE stream (headers & query secrets redacted)
   ssespec replay  <file> [options]      Replay a recorded .sse.jsonl cassette
   ssespec inspect <file> [options]      Inspect & summarize a .sse.jsonl cassette
   ssespec fixture <preset> [options]    Print a wire-encoded SSE fixture to stdout
+
+Global Flags:
+  -h, --help            Show this help message
+  -v, --version         Print ssespec version
 
 Presets:
   generic | openai | openai-responses | anthropic | gemini | mcp
@@ -47,6 +53,7 @@ Probe Options:
   --headers <json>      JSON object of request headers
   --body <string>       Request body string
   --timeout <ms>        Request timeout in ms (default: 15000)
+  --max-events <n>      Stop after N events (default: 10000)
   --resume              Also verify Last-Event-ID resumption
   --json                Output JSON report
   --junit <file>        Write JUnit XML report to file
@@ -62,6 +69,19 @@ interface ParsedArgs {
   multiHeaders: Record<string, string>;
 }
 
+function addHeaderPair(multiHeaders: Record<string, string>, rawPair: string): void {
+  const colonIdx = rawPair.indexOf(':');
+  if (colonIdx === -1) {
+    throw new Error(`Invalid header "${rawPair}". Expected "Key: Value".`);
+  }
+  const hKey = rawPair.slice(0, colonIdx).trim();
+  const hVal = rawPair.slice(colonIdx + 1).trim();
+  if (!hKey) {
+    throw new Error(`Invalid header "${rawPair}". Header name cannot be empty.`);
+  }
+  multiHeaders[hKey] = hVal;
+}
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -74,25 +94,30 @@ function parseArgs(argv: string[]): ParsedArgs {
       if (!next) {
         throw new Error(`Missing value after ${token}. Expected "Key: Value".`);
       }
-      const colonIdx = next.indexOf(':');
-      if (colonIdx === -1) {
-        throw new Error(`Invalid header "${next}". Expected "Key: Value".`);
-      }
-      const hKey = next.slice(0, colonIdx).trim();
-      const hVal = next.slice(colonIdx + 1).trim();
-      multiHeaders[hKey] = hVal;
+      addHeaderPair(multiHeaders, next);
       i++;
+    } else if (token.startsWith('--header=')) {
+      addHeaderPair(multiHeaders, token.slice('--header='.length));
     } else if (token.startsWith('--')) {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--') && next !== '-H') {
-        flags.set(key, next);
-        i++;
+      const eqIdx = token.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = token.slice(2, eqIdx);
+        const val = token.slice(eqIdx + 1);
+        flags.set(key, val);
       } else {
-        flags.set(key, true);
+        const key = token.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith('--') && next !== '-H' && next !== '-h' && next !== '-v') {
+          flags.set(key, next);
+          i++;
+        } else {
+          flags.set(key, true);
+        }
       }
     } else if (token === '-h') {
       flags.set('help', true);
+    } else if (token === '-v') {
+      flags.set('version', true);
     } else {
       positionals.push(token);
     }
@@ -187,8 +212,13 @@ function buildChaosFromFlags(flags: Map<string, string | boolean>): ChaosFaultCo
 
 async function main(): Promise<void> {
   const { positionals, flags, multiHeaders } = parseArgs(process.argv.slice(2));
-  const command = positionals[0];
 
+  if (flags.get('version') === true) {
+    process.stdout.write(`ssespec v${CLI_VERSION}\n`);
+    return;
+  }
+
+  const command = positionals[0];
   if (!command || flags.get('help') === true) {
     process.stdout.write(HELP);
     return;
@@ -262,6 +292,7 @@ async function main(): Promise<void> {
       const mergedHeaders = { ...jsonHeaders, ...multiHeaders };
       const body = getStringFlag(flags, 'body');
       const timeoutMs = getIntFlag(flags, 'timeout') ?? 15000;
+      const maxEvents = getIntFlag(flags, 'max-events');
       const testResumption = flags.get('resume') === true;
 
       const result = await probeSSEEndpoint({
@@ -271,6 +302,7 @@ async function main(): Promise<void> {
         ...(body !== undefined ? { body } : {}),
         preset,
         timeoutMs,
+        ...(maxEvents !== undefined ? { maxEvents } : {}),
         testResumption,
       });
 
@@ -333,7 +365,9 @@ async function main(): Promise<void> {
       process.stdout.write(
         `ssespec record proxy listening on ${handle.url} -> ${upstream} (saving to ${outputFile})\n`
       );
-      process.stdout.write('Sensitive headers (Authorization, API keys, Cookies) are auto-redacted.\n');
+      process.stdout.write(
+        'Sensitive headers and query secrets (Authorization, API keys, Cookies, ?key=) are auto-redacted.\n'
+      );
       const shutdown = async () => {
         await handle.close();
         process.exit(0);

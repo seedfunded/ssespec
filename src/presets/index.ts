@@ -107,7 +107,7 @@ export function createSSEFixture(
           }),
         },
         {
-          event: 'response.content_block.added',
+          event: 'response.content_part.added',
           data: JSON.stringify({
             type: 'response.content_part.added',
             sequence_number: seq++,
@@ -457,6 +457,11 @@ export function validateSSEStream(
             sequence_number?: number;
             delta?: string;
           };
+          if (parsed.type && evt.event !== 'message' && parsed.type !== evt.event) {
+            errors.push(
+              `Event #${i}: SSE event "${evt.event}" does not match JSON type "${parsed.type}".`
+            );
+          }
           if (parsed.type === 'response.created') sawCreated = true;
           if (
             parsed.type === 'response.completed' ||
