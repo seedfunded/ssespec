@@ -30,5 +30,7 @@ if (existsSync(cliPath)) {
   if (!raw.startsWith('#!/usr/bin/env node')) {
     writeFileSync(cliPath, '#!/usr/bin/env node\n' + raw, 'utf8');
   }
-  chmodSync(cliPath, 0o755);
+  if (process.platform !== 'win32') {
+    chmodSync(cliPath, 0o755);
+  }
 }
