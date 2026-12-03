@@ -10,7 +10,7 @@ inputs:
     description: 'Target SSE endpoint URL to probe and validate'
     required: true
   preset:
-    description: 'Protocol preset to validate against (generic, openai, anthropic, gemini, mcp)'
+    description: 'Protocol preset to validate against (generic, openai, openai-responses, anthropic, gemini, mcp)'
     required: false
     default: 'generic'
   method:
@@ -29,6 +29,14 @@ inputs:
     description: 'Maximum duration in milliseconds to wait for the stream'
     required: false
     default: '15000'
+  max-events:
+    description: 'Optional maximum number of events to consume before completing'
+    required: false
+    default: ''
+  resume:
+    description: 'Set to "true" to verify Last-Event-ID resumption on the endpoint'
+    required: false
+    default: 'false'
   junit:
     description: 'Optional file path to write JUnit XML test results'
     required: false
@@ -39,15 +47,31 @@ runs:
   steps:
     - name: Run ssespec probe
       shell: bash
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_PRESET: ${{ inputs.preset }}
+        INPUT_METHOD: ${{ inputs.method }}
+        INPUT_HEADERS: ${{ inputs.headers }}
+        INPUT_BODY: ${{ inputs.body }}
+        INPUT_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        INPUT_MAX_EVENTS: ${{ inputs.max-events }}
+        INPUT_RESUME: ${{ inputs.resume }}
+        INPUT_JUNIT: ${{ inputs.junit }}
       run: |
-        ARGS=("probe" "${{ inputs.url }}" "--preset" "${{ inputs.preset }}" "--method" "${{ inputs.method }}" "--timeout" "${{ inputs.timeout-ms }}")
-        if [ -n "${{ inputs.headers }}" ]; then
-          ARGS+=("--headers" "${{ inputs.headers }}")
+        ARGS=("probe" "$INPUT_URL" "--preset" "$INPUT_PRESET" "--method" "$INPUT_METHOD" "--timeout" "$INPUT_TIMEOUT_MS")
+        if [ -n "$INPUT_HEADERS" ]; then
+          ARGS+=("--headers" "$INPUT_HEADERS")
         fi
-        if [ -n "${{ inputs.body }}" ]; then
-          ARGS+=("--body" "${{ inputs.body }}")
+        if [ -n "$INPUT_BODY" ]; then
+          ARGS+=("--body" "$INPUT_BODY")
         fi
-        if [ -n "${{ inputs.junit }}" ]; then
-          ARGS+=("--junit" "${{ inputs.junit }}")
+        if [ -n "$INPUT_MAX_EVENTS" ]; then
+          ARGS+=("--max-events" "$INPUT_MAX_EVENTS")
+        fi
+        if [ "$INPUT_RESUME" = "true" ]; then
+          ARGS+=("--resume")
+        fi
+        if [ -n "$INPUT_JUNIT" ]; then
+          ARGS+=("--junit" "$INPUT_JUNIT")
         fi
         npx ssespec@1 "${ARGS[@]}"
