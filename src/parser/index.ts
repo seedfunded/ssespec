@@ -1,6 +1,8 @@
 import type {
+  ParseSSEJsonOptions,
   SSEEvent,
   SSEEventInput,
+  SSEJsonEvent,
   SSEParser,
   SSEParserCallbacks,
   SSEParserLimits,
@@ -30,8 +32,8 @@ function assertValidLastEventId(id: string): void {
  *   on large multi-chunk frames)
  * - Configurable memory bounds (`maxLineLength`, `maxDataFields`, `maxEventSize`) to defend
  *   against unbounded line/field memory exhaustion (CVE-2026-109924 class DoS)
- * - Handles arbitrary 1-byte / mid-UTF-8 chunk splits, \r\n / \r / \n, leading UTF-8 BOM,
- *   multi-line `data:`, persistent `id:` (ignoring U+0000), strict ASCII `retry:`, and `:comments`.
+ * - Strictly separates WHATWG `lastEventIdBuffer` from committed `lastEventId` so unterminated
+ *   EOF frames never advance `Last-Event-ID` prematurely
  */
 export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
   const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
@@ -54,6 +56,8 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
   let dataLines: string[] = [];
   let eventDataSize = 0;
   let hasData = false;
+  // WHATWG 9.2.6: `id:` writes to the lastEventIdBuffer; lastEventId is only committed on blank line.
+  let lastEventIdBuffer = initialId;
   let lastEventId = initialId;
   let pendingRetry: number | undefined;
 
@@ -77,6 +81,9 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
   }
 
   function dispatchEvent(): void {
+    // WHATWG 9.2.6 Step 1: commit lastEventIdBuffer even if data buffer is empty
+    lastEventId = lastEventIdBuffer;
+
     if (!hasData) {
       eventType = '';
       pendingRetry = undefined;
@@ -148,7 +155,7 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
       case 'id':
         // WHATWG spec: ignore id field if it contains U+0000 NULL
         if (!value.includes('\0')) {
-          lastEventId = value;
+          lastEventIdBuffer = value;
         }
         break;
       case 'retry':
@@ -240,7 +247,8 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
       if (lineChunks.length > 0) {
         processLine(consumeLineBuffer());
       }
-      // Per WHATWG spec, an unterminated event without a trailing blank line is NOT dispatched.
+      // Per WHATWG spec, an unterminated event without a trailing blank line is NOT dispatched
+      // and its pending id buffer does NOT overwrite lastEventId.
     },
 
     reset(): void {
@@ -252,6 +260,7 @@ export function createSSEParser(callbacks: SSEParserCallbacks): SSEParser {
       dataLines = [];
       eventDataSize = 0;
       hasData = false;
+      lastEventIdBuffer = '';
       lastEventId = '';
       pendingRetry = undefined;
     },
@@ -311,6 +320,56 @@ export async function* parseSSEStream(
     }
   } finally {
     reader.releaseLock();
+  }
+}
+
+function isReadableStream(value: unknown): value is ReadableStream<Uint8Array | string> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as ReadableStream).getReader === 'function'
+  );
+}
+
+/**
+ * Typed JSON async generator over any SSE source (`ReadableStream` from `fetch` OR
+ * `AsyncIterable<SSEEvent>` from `connectSSE()` / `parseSSEStream()`).
+ * Automatically skips empty priming frames and `[DONE]` sentinels by default.
+ */
+export async function* parseSSEJson<T = unknown>(
+  source: ReadableStream<Uint8Array | string> | AsyncIterable<SSEEvent>,
+  options: ParseSSEJsonOptions = {}
+): AsyncGenerator<SSEJsonEvent<T>, void, undefined> {
+  const skipEmpty = options.skipEmpty ?? true;
+  const sentinels = new Set(options.sentinels ?? ['[DONE]']);
+  const eventsIterable = isReadableStream(source)
+    ? parseSSEStream(source, options.limits)
+    : source;
+
+  for await (const raw of eventsIterable) {
+    const trimmed = raw.data.trim();
+    if (skipEmpty && trimmed.length === 0) {
+      continue;
+    }
+    if (sentinels.has(trimmed)) {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(raw.data) as T;
+      yield {
+        raw,
+        event: raw.event,
+        id: raw.id,
+        data: parsed,
+      };
+    } catch (err) {
+      if (options.onInvalidJson) {
+        options.onInvalidJson(err as Error, raw);
+      } else {
+        throw err;
+      }
+    }
   }
 }
 

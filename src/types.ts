@@ -51,6 +51,28 @@ export interface SSEParser {
   readonly lastEventId: string;
 }
 
+export interface SSEJsonEvent<T = unknown> {
+  /** Original parsed SSE frame metadata (`event`, `id`, `retry`, raw `data`). */
+  raw: SSEEvent;
+  /** Event type (shortcut for `raw.event`). */
+  event: string;
+  /** Event ID (shortcut for `raw.id`). */
+  id: string;
+  /** JSON-parsed payload. */
+  data: T;
+}
+
+export interface ParseSSEJsonOptions {
+  /** Skip empty `data` frames (such as MCP priming events) instead of throwing (default: true). */
+  skipEmpty?: boolean;
+  /** Sentinel strings to skip/terminate on (default: `['[DONE]']`). */
+  sentinels?: readonly string[];
+  /** Optional custom handler when a frame contains invalid JSON (rethrows if omitted). */
+  onInvalidJson?: (error: Error, raw: SSEEvent) => void;
+  /** Memory safety limits when passing a raw ReadableStream. */
+  limits?: SSEParserLimits;
+}
+
 export interface PresetFixtureOptions {
   /** Custom tokens/messages to stream. */
   tokens?: string[];
@@ -110,6 +132,8 @@ export interface ChaosFaultConfig {
   duplicateEventIndex?: number;
   /** Inject a malformed non-JSON data frame at the given 0-based index. */
   corruptJsonAtIndex?: number;
+  /** Stall the stream mid-flight after N emitted chunks for `durationMs` (tests idleTimeoutMs). */
+  stallAfterChunks?: { after: number; durationMs: number };
 }
 
 export interface CreateSSEResponseOptions {
@@ -175,6 +199,8 @@ export interface ConnectSSEOptions {
   maxRetryMs?: number;
   /** Optional initial Last-Event-ID to send on the first request. */
   lastEventId?: string;
+  /** Abort and reconnect if no bytes (events or keepalive comments) arrive within this many ms. */
+  idleTimeoutMs?: number;
   /** Require `Content-Type: text/event-stream` on 2xx responses (default: true). */
   validateContentType?: boolean;
   /** Memory safety limits forwarded to the internal SSE parser. */

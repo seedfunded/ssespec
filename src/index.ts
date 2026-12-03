@@ -3,6 +3,7 @@ export {
   createSSEParser,
   parseSSEText,
   parseSSEStream,
+  parseSSEJson,
   createSSETransformStream,
   encodeSSEEvent,
   encodeSSEStream,

@@ -174,4 +174,35 @@ describe('ssespec — WHATWG SSE parser & encoder', () => {
       /NULL/
     );
   });
+
+  it('WHATWG 9.2.6: unterminated id: at EOF does not overwrite committed lastEventId', () => {
+    const events: SSEEvent[] = [];
+    const parser = createSSEParser({ onEvent: (e) => events.push(e) });
+    parser.feed('id: committed-1\ndata: ok\n\nid: uncommitted-2\ndata: partial');
+    parser.flush();
+
+    assert.equal(events.length, 1);
+    assert.equal(parser.lastEventId, 'committed-1');
+  });
+
+  it('parseSSEJson yields typed JSON events while skipping empty priming frames and [DONE]', async () => {
+    const { parseSSEJson } = await import('../index.js');
+    const raw = [
+      'id: 0\ndata: \n\n',
+      'id: 1\nevent: delta\ndata: {"token":"hi"}\n\n',
+      'id: 2\ndata: [DONE]\n\n',
+    ].join('');
+    const stream = new ReadableStream<string>({
+      start(c) {
+        c.enqueue(raw);
+        c.close();
+      },
+    });
+
+    const items: Array<{ id: string; token: string }> = [];
+    for await (const evt of parseSSEJson<{ token: string }>(stream)) {
+      items.push({ id: evt.id, token: evt.data.token });
+    }
+    assert.deepEqual(items, [{ id: '1', token: 'hi' }]);
+  });
 });
