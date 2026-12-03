@@ -143,7 +143,11 @@ export function createChaosSSEStream(
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        for (const chunk of chunks) {
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i]!;
+          if (chaos.stallAfterChunks && i === chaos.stallAfterChunks.after) {
+            await sleep(chaos.stallAfterChunks.durationMs);
+          }
           if (chaos.jitterMs) {
             const [minMs, maxMs] = chaos.jitterMs;
             const span = Math.max(0, maxMs - minMs);

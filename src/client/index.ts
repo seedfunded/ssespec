@@ -33,12 +33,41 @@ function parseRetryAfterMs(headerValue: string | null): number | undefined {
   return undefined;
 }
 
+class IdleTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`SSE stream idle timeout after ${ms}ms with no incoming bytes`);
+    this.name = 'IdleTimeoutError';
+  }
+}
+
+async function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs?: number
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!idleTimeoutMs || idleTimeoutMs <= 0) {
+    return reader.read();
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new IdleTimeoutError(idleTimeoutMs)), idleTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 /**
  * Resilient, zero-dependency `fetch`-based SSE client (runs in Node 20+, Bun, Deno,
  * Cloudflare Workers, and Browsers).
  *
  * Unlike native `EventSource`, `connectSSE` supports:
  * - `POST` requests, JSON bodies, custom `Authorization` headers, and `AbortSignal`
+ * - `idleTimeoutMs` zombie/stalled-stream watchdog with automatic `Last-Event-ID` reconnect
  * - `onOpen(response)` hook and automatic `Content-Type: text/event-stream` validation
  * - Automatic `Last-Event-ID` tracking & reconnection on premature stream termination
  * - Server-driven `retry:` interval updates (per WHATWG 9.2.6) + `Retry-After` on 429/503
@@ -55,6 +84,7 @@ export async function* connectSSE(
   const maxRetries = options.maxRetries ?? 5;
   const maxRetryMs = options.maxRetryMs ?? 30000;
   const validateContentType = options.validateContentType ?? true;
+  const idleTimeoutMs = options.idleTimeoutMs;
   let serverRetryMs = options.initialRetryMs ?? 1000;
   let lastEventId = options.lastEventId ?? '';
   let mcpSessionId: string | undefined;
@@ -86,12 +116,16 @@ export async function* connectSSE(
     let reconnectReason = 'stream-ended';
     let retryAfterMs: number | undefined;
 
+    const attemptController = new AbortController();
+    const forwardAbort = () => attemptController.abort(options.signal?.reason);
+    options.signal?.addEventListener('abort', forwardAbort, { once: true });
+
     try {
       const res = await fetchFn(url, {
         method,
         headers,
         ...(options.body !== undefined ? { body: options.body as BodyInit } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal: attemptController.signal,
       });
 
       await options.onOpen?.(res);
@@ -148,7 +182,7 @@ export async function* connectSSE(
           const reader = res.body.getReader();
           try {
             while (true) {
-              const { value, done } = await reader.read();
+              const { value, done } = await readWithIdleTimeout(reader, idleTimeoutMs);
               if (done) break;
               parser.feed(value);
               while (queue.length > 0) {
@@ -170,6 +204,13 @@ export async function* connectSSE(
                 return;
               }
             }
+          } catch (readErr) {
+            if (readErr instanceof IdleTimeoutError) {
+              attemptController.abort(readErr);
+              await reader.cancel().catch(() => {});
+              throw readErr;
+            }
+            throw readErr;
           } finally {
             reader.releaseLock();
           }
@@ -207,7 +248,14 @@ export async function* connectSSE(
         throw err;
       }
       shouldReconnect = true;
-      reconnectReason = err instanceof Error ? err.message : 'network-error';
+      reconnectReason =
+        err instanceof IdleTimeoutError
+          ? 'idle-timeout'
+          : err instanceof Error
+            ? err.message
+            : 'network-error';
+    } finally {
+      options.signal?.removeEventListener('abort', forwardAbort);
     }
 
     if (!shouldReconnect || attempt >= maxRetries) {

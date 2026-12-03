@@ -256,4 +256,42 @@ describe('ssespec — protocol presets, connectSSE, createSSEResponse, security 
     assert.equal(summary.durationMs, 12);
     assert.equal(summary.lastEventId, 'r1');
   });
+
+  it('connectSSE detects stalled zombie streams via idleTimeoutMs and recovers with Last-Event-ID', async () => {
+    let calls = 0;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      calls++;
+      const headers = new Headers(init?.headers);
+      if (calls === 1) {
+        // First connection emits 1 event then stalls for 500ms (triggers idleTimeoutMs=40)
+        return createSSEResponse(
+          [
+            { id: 's-1', retry: 5, data: '{"step":1}' },
+            { id: 's-2', data: '{"step":2}' },
+          ],
+          {
+            chaos: { splitBytes: 36, stallAfterChunks: { after: 1, durationMs: 500 } },
+          }
+        );
+      }
+      assert.equal(headers.get('last-event-id'), 's-1');
+      return createSSEResponse([{ id: 's-2', data: '{"step":2}' }]);
+    };
+
+    const reasons: string[] = [];
+    const seen: string[] = [];
+    for await (const evt of connectSSE('https://example.test/stream', {
+      fetch: mockFetch,
+      idleTimeoutMs: 40,
+      maxRetries: 2,
+      onReconnect: (info) => reasons.push(info.reason),
+      stopOn: (e) => e.id === 's-2',
+    })) {
+      seen.push(evt.id);
+    }
+
+    assert.equal(calls, 2);
+    assert.deepEqual(reasons, ['idle-timeout']);
+    assert.deepEqual(seen, ['s-1', 's-2']);
+  });
 });
