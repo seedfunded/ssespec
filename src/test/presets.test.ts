@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   SUPPORTED_PRESETS,
   connectSSE,
@@ -218,7 +220,7 @@ describe('ssespec — protocol presets, connectSSE, createSSEResponse, security 
     const upstream = await startMockSSEServer({ preset: 'generic' });
     const proxy = await startRecordProxy({
       upstream: upstream.url,
-      outputFile: '/tmp/ssespec-ssrf-test-unused.sse.jsonl',
+      outputFile: join(tmpdir(), 'ssespec-ssrf-test-unused.sse.jsonl'),
     });
 
     try {
