@@ -53,6 +53,8 @@ export function isSensitiveHeader(name: string, extraRedact: readonly string[] =
 /**
  * Copies HTTP headers while automatically redacting credentials, API keys, cookies, and tokens.
  */
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function redactHeaders(
   headers: Record<string, string | string[] | undefined>,
   extraRedact: readonly string[] = []
@@ -60,8 +62,10 @@ export function redactHeaders(
   const out: Record<string, string> = {};
   for (const [key, rawValue] of Object.entries(headers)) {
     if (rawValue === undefined) continue;
+    const lower = key.toLowerCase();
+    if (DANGEROUS_KEYS.has(lower)) continue;
     const value = Array.isArray(rawValue) ? rawValue.join(', ') : rawValue;
-    out[key.toLowerCase()] = isSensitiveHeader(key, extraRedact) ? '[REDACTED]' : value;
+    out[lower] = isSensitiveHeader(key, extraRedact) ? '[REDACTED]' : value;
   }
   return out;
 }
@@ -325,44 +329,58 @@ export async function startReplayServer(options: ReplayerOptions): Promise<Runni
   const speed = options.speed ?? 0;
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
+    try {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-headers': '*',
+          'access-control-allow-methods': 'GET, POST, OPTIONS',
+        });
+        res.end();
+        return;
+      }
+
+      // Drain POST/PUT request bodies so clients do not encounter ECONNRESET
+      if (req.method === 'POST' || req.method === 'PUT') {
+        for await (const _chunk of req) {
+          // intentionally drained
+        }
+      }
+
+      const headers: Record<string, string> = {
+        'content-type': meta.responseHeaders['content-type'] ?? 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
         'access-control-allow-origin': '*',
-        'access-control-allow-headers': '*',
-        'access-control-allow-methods': 'GET, POST, OPTIONS',
-      });
-      res.end();
-      return;
-    }
+      };
 
-    const headers: Record<string, string> = {
-      'content-type': meta.responseHeaders['content-type'] ?? 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-      'access-control-allow-origin': '*',
-    };
+      res.writeHead(meta.statusCode || 200, headers);
 
-    res.writeHead(meta.statusCode || 200, headers);
-
-    let prevOffset = 0;
-    for (const chunk of chunks) {
-      if (res.writableEnded || res.destroyed) break;
-      const deltaMs = Math.max(0, chunk.offsetMs - prevOffset);
-      prevOffset = chunk.offsetMs;
-
-      if (speed > 0 && deltaMs > 0) {
-        await sleep(Math.round(deltaMs / speed));
-      }
-
-      const rawBytes = new Uint8Array(Buffer.from(chunk.dataBase64, 'base64'));
-      const subChunks = options.chaos ? sliceIntoChaosChunks(rawBytes, options.chaos) : [rawBytes];
-      for (const sub of subChunks) {
+      let prevOffset = 0;
+      for (const chunk of chunks) {
         if (res.writableEnded || res.destroyed) break;
-        res.write(sub);
-      }
-    }
+        const deltaMs = Math.max(0, chunk.offsetMs - prevOffset);
+        prevOffset = chunk.offsetMs;
 
-    res.end();
+        if (speed > 0 && deltaMs > 0) {
+          await sleep(Math.round(deltaMs / speed));
+        }
+
+        const rawBytes = new Uint8Array(Buffer.from(chunk.dataBase64, 'base64'));
+        const subChunks = options.chaos ? sliceIntoChaosChunks(rawBytes, options.chaos) : [rawBytes];
+        for (const sub of subChunks) {
+          if (res.writableEnded || res.destroyed) break;
+          res.write(sub);
+        }
+      }
+
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+      }
+      res.end(JSON.stringify({ error: (err as Error).message }));
+    }
   });
 
   await new Promise<void>((resolve, reject) => {

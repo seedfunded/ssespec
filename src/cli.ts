@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { formatProbeJUnit, probeSSEEndpoint } from './chaos/index.js';
 import { encodeSSEStream } from './parser/index.js';
@@ -6,7 +7,17 @@ import { inspectCassette, startRecordProxy, startReplayServer } from './recorder
 import { startMockSSEServer } from './server/index.js';
 import type { ChaosFaultConfig, PresetFixtureOptions, SSEPresetName } from './types.js';
 
-const CLI_VERSION = '1.2.0';
+function readPackageVersion(): string {
+  try {
+    const pkgUrl = new URL('../../package.json', import.meta.url);
+    const pkg = JSON.parse(readFileSync(pkgUrl, 'utf8')) as { version?: string };
+    return pkg.version ?? '1.3.0';
+  } catch {
+    return '1.3.0';
+  }
+}
+
+const CLI_VERSION = readPackageVersion();
 
 const HELP = `ssespec v${CLI_VERSION} — Zero-dependency SSE (text/event-stream) mock, record/replay & chaos CLI
 

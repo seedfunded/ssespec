@@ -60,7 +60,9 @@ export async function startMockSSEServer(
     const flatHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
-      flatHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v;
+      const lower = k.toLowerCase();
+      if (lower === '__proto__' || lower === 'constructor' || lower === 'prototype') continue;
+      flatHeaders[lower] = Array.isArray(v) ? v.join(', ') : v;
     }
 
     requests.push({
