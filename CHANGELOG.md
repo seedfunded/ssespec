@@ -2,6 +2,20 @@
 
 All notable changes to `ssespec` are documented in this file.
 
+## [1.3.0] - 2026-12-04
+
+### Security & Spec Fixes
+- **Eliminated `CWE-78` GitHub Actions script injection in `action.yml`:** Passed all composite action inputs (`url`, `preset`, `method`, `headers`, `body`, `timeout-ms`, `max-events`, `resume`, `junit`) through `env:` instead of raw `${{ inputs.* }}` shell interpolation, and added `resume` and `max-events` action inputs.
+- **WHATWG 9.2.6 `lastEventIdBuffer` fix (`src/parser/index.ts`):** Separated `lastEventIdBuffer` from committed `lastEventId` so an unterminated `id:` frame at EOF without a blank-line terminator never advances `Last-Event-ID` prematurely.
+- **Prototype-pollution guard (`src/recorder/index.ts`, `src/server/index.ts`):** Filtered `__proto__`, `constructor`, and `prototype` keys from dynamic header maps.
+- **Fixed `POST` `ECONNRESET` in `startReplayServer` (`src/recorder/index.ts`):** Drained incoming `POST`/`PUT` request bodies before closing the replay response and wrapped the handler in `try/catch`.
+- **Dynamic CLI version (`src/cli.ts`):** `ssespec --version` now reads directly from `package.json` so it can never drift.
+
+### Added
+- **Zombie / stalled stream watchdog (`idleTimeoutMs`) in `connectSSE()`:** Automatically aborts hung `reader.read()` calls when no bytes (events or keepalives) arrive within `idleTimeoutMs` and reconnects via `Last-Event-ID` (`reason: 'idle-timeout'`).
+- **`stallAfterChunks` chaos fault (`src/chaos/index.ts`):** Deterministically stalls a stream mid-flight to test client `idleTimeoutMs` recovery in CI.
+- **`parseSSEJson<T>(source, options?)` (`src/parser/index.ts`):** Typed JSON async generator over any `ReadableStream` or `AsyncIterable<SSEEvent>` that automatically skips empty priming frames and `[DONE]` sentinels.
+
 ## [1.2.0] - 2026-12-03
 
 ### Security & Hardening

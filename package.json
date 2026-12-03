@@ -1,6 +1,6 @@
 {
   "name": "ssespec",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Zero-dependency SSE (text/event-stream) parser, OpenAI/Anthropic/Gemini/MCP fixture server, recorder/replay proxy, and chaos test harness.",
   "keywords": [
     "sse",

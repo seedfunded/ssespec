@@ -81,6 +81,21 @@ const response = createSSEResponse("openai-responses", {
 });
 ```
 
+### 5. Typed JSON streaming (`parseSSEJson`) + zombie-stream watchdog (`idleTimeoutMs`)
+
+```ts
+import { connectSSE, parseSSEJson } from "ssespec";
+
+const stream = connectSSE("http://127.0.0.1:4040", {
+  idleTimeoutMs: 15000, // aborts stalled zombie connections and reconnects with Last-Event-ID
+  maxRetries: 5,
+});
+
+for await (const { event, data } of parseSSEJson<{ delta?: string }>(stream)) {
+  console.log(event, data.delta);
+}
+```
+
 ## Security & Reliability Guarantees
 
 - **O(N) bounded parser (`limits`):** Fragment-array line buffering prevents O(N^2) blowups on large multi-chunk frames; default `maxLineLength` (1 MiB), `maxDataFields` (100k), and `maxEventSize` (16 MiB) defend against unbounded memory DoS.
